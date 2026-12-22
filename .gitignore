@@ -1,0 +1,10 @@
+# Dependencies (installed per-plugin when a bundle declares them)
+node_modules/
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*

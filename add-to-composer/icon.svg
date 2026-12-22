@@ -1,0 +1,10 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="18" cy="18.5" r="3.8" stroke="url(#add-to-composer-at)" stroke-width="3" />
+  <path d="M21.8 14.7V19.45A2.85 2.85 0 0 0 27.5 19.45V18.5A9.5 9.5 0 1 0 22.46 26.89" stroke="url(#add-to-composer-at)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+  <defs>
+    <linearGradient id="add-to-composer-at" x1="18" y1="8" x2="18" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7AC2FF" />
+      <stop offset="1" stop-color="#4A65E8" />
+    </linearGradient>
+  </defs>
+</svg>

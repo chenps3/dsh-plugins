@@ -1,0 +1,1 @@
+{ "meta": { "title": "Add to composer", "description": "Adds an Add to composer item to every file context menu. It inserts the file as an @ reference into the current session's draft without sending. Files only; folders are not supported." } }

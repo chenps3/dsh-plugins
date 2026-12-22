@@ -1,0 +1,12 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="glm-usage-gauge" x1="18" y1="7" x2="18" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7AC2FF" />
+      <stop offset="1" stop-color="#4A65E8" />
+    </linearGradient>
+  </defs>
+  <path d="M7 24.5a11 11 0 0 1 22 0" stroke="url(#glm-usage-gauge)" stroke-width="3" stroke-linecap="round" />
+  <path d="M18 24.5l5.2-6.4" stroke="url(#glm-usage-gauge)" stroke-width="3" stroke-linecap="round" />
+  <circle cx="18" cy="24.5" r="2.6" fill="url(#glm-usage-gauge)" />
+  <path d="M11 29.5h14" stroke="url(#glm-usage-gauge)" stroke-width="3" stroke-linecap="round" />
+</svg>

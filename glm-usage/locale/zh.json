@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GLM Coding Plan 用量",
+    "description": "在 DSH 里直接查看智谱 GLM Coding Plan 的额度：左侧边栏底部（账号那排的上方）加一个「GLM额度」按钮；点击弹出对齐智谱用量页的浮窗：5小时额度、周额度、MCP每月额度三张卡片，显示已用百分比、进度条和重置时间，可手动刷新；/glm-usage 命令输出完整报告；智能体可用 glm_quota 工具查询。复用 zai-coding-cn 供应商已配置的套餐 Key，查询本身不消耗套餐额度。"
+  }
+}

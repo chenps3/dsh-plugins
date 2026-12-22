@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GLM Coding Plan usage",
+    "description": "Shows your GLM Coding Plan (Zhipu) quota inside DSH: a \"GLM quota\" button in the sidebar foot that opens a card styled like Zhipu's usage page with three tiles (5-hour, weekly, monthly MCP), each showing the used percent, a progress bar and its reset time, the /glm-usage command for a full report, and the glm_quota agent tool. Reads the plan key configured for the zai-coding-cn provider; the query does not consume plan quota."
+  }
+}

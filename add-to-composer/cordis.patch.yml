@@ -1,0 +1,3 @@
+- insert:
+    - id: add-to-composer
+      name: '@local/add-to-composer'

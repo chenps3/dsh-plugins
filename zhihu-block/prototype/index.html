@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>原型：知乎黑名单屏蔽交互</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #f6f6f6; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: #1a1a1a; }
+  .container { max-width: 640px; margin: 24px auto 80px; }
+  .notice { background: #fffbe6; border: 1px solid #ffe58f; border-radius: 6px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; color: #8c6d1f; line-height: 1.7; }
+  .notice b { color: #d48806; }
+
+  /* ====== 模拟知乎卡片 ====== */
+  .card { background: #fff; border-radius: 4px; padding: 16px 20px; margin-bottom: 10px; box-shadow: 0 1px 3px rgba(18,18,18,.08); position: relative; }
+  .card .meta { font-size: 14px; color: #646464; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .card .avatar { width: 24px; height: 24px; border-radius: 50%; background: #3eb5f5; color: #fff; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .card .author { color: #1a1a1a; font-weight: 500; }
+  .card .badge { font-size: 12px; color: #b4b9bf; }
+  .card h2 { font-size: 17px; margin-bottom: 8px; }
+  .card .excerpt { font-size: 14.5px; color: #444; line-height: 1.8; }
+  .card .actions { margin-top: 10px; display: flex; gap: 16px; font-size: 13px; color: #9aa0a6; }
+
+  /* ====== 原型新增：卡片上的「屏蔽此人」按钮 ====== */
+  .block-btn { position: absolute; top: 12px; right: 16px; font-size: 12px; color: #9aa0a6; background: none; border: none; cursor: pointer; padding: 4px 8px; border-radius: 4px; }
+  .block-btn:hover { color: #d4304b; background: #fff0f2; }
+
+  /* ====== 原型新增：占位条 ====== */
+  .blocked-bar { background: #f7f8fa; border-radius: 4px; padding: 10px 16px; margin-bottom: 10px; box-shadow: 0 1px 3px rgba(18,18,18,.06); display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #646464; cursor: pointer; user-select: none; }
+  .blocked-bar .icon { color: #b4b9bf; font-size: 14px; }
+  .blocked-bar .name { color: #1a1a1a; font-weight: 500; }
+  .blocked-bar .arrow { margin-left: auto; color: #b4b9bf; font-size: 12px; transition: transform .15s; }
+  .blocked-bar.open .arrow { transform: rotate(90deg); }
+  .blocked-bar:hover { background: #f0f1f2; }
+  .blocked-bar .unblock { color: #056de8; cursor: pointer; margin-left: 8px; }
+  .blocked-bar .unblock:hover { text-decoration: underline; }
+
+  /* 展开后原文包在占位条下方：grid 0fr→1fr 平滑过渡高度，内部再淡入上滑 */
+  .hidden-content {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows .28s cubic-bezier(.4, 0, .2, 1);
+  }
+  .hidden-content > * {
+    overflow: hidden;
+    min-height: 0;
+    opacity: 0;
+    transform: translateY(-8px);
+    transition: opacity .22s ease .05s, transform .28s cubic-bezier(.4, 0, .2, 1);
+  }
+  .expanded .hidden-content { grid-template-rows: 1fr; margin-top: 10px; }
+  .expanded .hidden-content > * { opacity: 1; transform: translateY(0); }
+  .expanded .blocked-bar { border-radius: 4px 4px 0 0; }
+  .expanded .hidden-content > * { border-radius: 0 0 4px 4px; box-shadow: 0 1px 3px rgba(18,18,18,.06); background: #fff; padding: 14px 16px; }
+
+  /* toast */
+  #toast { position: fixed; bottom: 32px; left: 50%; transform: translateX(-50%); background: rgba(18,18,18,.9); color: #fff; padding: 10px 20px; border-radius: 6px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="notice">
+    <b>原型说明</b>（非真实知乎）：下面模拟推荐流。试试：
+    ① 点任意卡片右上角「屏蔽此人」→ 卡片变占位条（模拟双写：官方黑名单 + 本地名单）；
+    ② 点占位条本体 → 临时展开查看原文，再点收起；
+    ③ 点占位条上的「移出本地名单」→ 恢复卡片（仅本地名单可移除，官方拉黑需去知乎取消）。
+    展开状态不记忆：刷新/翻页后仍收起。
+  </div>
+
+  <div id="feed"></div>
+</div>
+<div id="toast"></div>
+
+<script>
+const users = [
+  { token: 'zhang-san-01', name: '张三',   avatarBg: '#3eb5f5', title: '为什么很多人开始反感无效加班文化？', excerpt: '先说结论：无效加班的本质是用工时的可见性替代产出的可度量性……我在这家公司三年，见过太多下午六点开始打开文档装忙的人。' },
+  { token: 'lao-wang',     name: '老王聊车', avatarBg: '#f5a623', title: '二十万预算买电车还是油车？', excerpt: '作为一个开过 30+ 台车的老司机，我的建议是：家里没桩别买电车，这话我说了五年，今天依然成立。' },
+  { token: 'li-si',        name: '李四',   avatarBg: '#7c5cff', title: '程序员 35 岁危机是真的吗？', excerpt: '不是危机，是筛选。我 34 岁被裁，36 岁年薪反而涨了 40%，关键在于你要在 30 岁之前想清楚自己卖的是什么。' },
+  { token: 'mei-jiang',    name: '美食家小美', avatarBg: '#e86b8a', title: '有哪些便宜大碗的家用调料推荐？', excerpt: '做饭五年，调料才是灵魂。这篇回答只推我自己回购过三次以上的，先从最容易被忽略的一瓶开始说起……' },
+  { token: 'a-qi',         name: '阿七',   avatarBg: '#22a06b', title: '一个人住是种什么体验？', excerpt: '独居第三年。最大的变化不是自由，而是你终于要直面自己所有的习惯——包括那些难看的部分。' },
+];
+
+// 本地屏蔽名单（模拟 GM_setValue）
+let localList = new Set();
+// 官方黑名单（模拟 v3 接口返回，双 ID 里的另一个键省略）
+let officialList = new Set();
+
+const feed = document.getElementById('feed');
+const toast = document.getElementById('toast');
+let toastTimer;
+function showToast(msg) {
+  toast.textContent = msg;
+  toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+}
+
+function render() {
+  feed.innerHTML = '';
+  users.forEach(u => {
+    if (localList.has(u.token) || officialList.has(u.token)) {
+      feed.appendChild(renderBlocked(u, officialList.has(u.token)));
+    } else {
+      feed.appendChild(renderCard(u));
+    }
+  });
+}
+
+function renderCard(u) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.innerHTML = `
+    <button class="block-btn" title="加入本地屏蔽名单并拉黑">屏蔽此人</button>
+    <div class="meta"><span class="avatar" style="background:${u.avatarBg}">${u.name[0]}</span><span class="author">${u.name}</span><span class="badge">发布了回答</span></div>
+    <h2>${u.title}</h2>
+    <div class="excerpt">${u.excerpt}</div>
+    <div class="actions"><span>👍 赞同 1.2k</span><span>💬 128 评论</span></div>`;
+  card.querySelector('.block-btn').addEventListener('click', () => {
+    // 双写：模拟 POST /api/v4/members/{token}/actions/block + 写本地名单
+    officialList.add(u.token);
+    localList.add(u.token);
+    showToast(`已屏蔽 ${u.name}（已写入知乎黑名单 + 本地名单）`);
+    render();
+  });
+  return card;
+}
+
+function renderBlocked(u, inOfficial) {
+  const wrap = document.createElement('div');
+  wrap.dataset.token = u.token;
+  wrap.innerHTML = `
+    <div class="blocked-bar">
+      <span class="icon">🚫</span>
+      <span>已屏蔽 <span class="name">${u.name}</span> 的回答${inOfficial ? '（知乎黑名单）' : '（本地名单）'}</span>
+      <span class="unblock">移出本地名单</span>
+      <span class="arrow">展开 ▾</span>
+    </div>
+    <div class="hidden-content"></div>`;
+
+  const bar = wrap.querySelector('.blocked-bar');
+  const content = wrap.querySelector('.hidden-content');
+  content.innerHTML = ''; // 放原文卡片（简化：不带按钮）
+  const orig = renderCard(u);
+  orig.querySelector('.block-btn').remove();
+  content.appendChild(orig);
+
+  bar.addEventListener('click', (e) => {
+    if (e.target.classList.contains('unblock')) return;
+    const opening = !wrap.classList.contains('expanded');
+    wrap.classList.toggle('expanded', opening);
+    bar.querySelector('.arrow').textContent = opening ? '收起 ▴' : '展开 ▾';
+  });
+  bar.querySelector('.unblock').addEventListener('click', () => {
+    if (inOfficial) {
+      showToast('此人在知乎官方黑名单中，请先到知乎设置里取消拉黑');
+      return;
+    }
+    localList.delete(u.token);
+    showToast(`已将 ${u.name} 移出本地名单`);
+    render();
+  });
+  return wrap;
+}
+
+render();
+</script>
+</body>
+</html>
