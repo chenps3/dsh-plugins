@@ -1,0 +1,487 @@
+/**
+ * Package building and importing for @local/dsh-sync.
+ *
+ * A package is a ZIP with this layout:
+ *
+ *   manifest.json                             source device and item counts
+ *   workspaces/<dirKey>/record.json           the sender's workspace record
+ *   workspaces/<dirKey>/sessions/<id>/<file>  session logs, copied verbatim
+ *   skills/<root>/<name>/...                  global skill bundles
+ *   attachments/<rel>                         content-addressed attachments
+ *
+ * `<dirKey>` is the sender's session directory name (`projectKey(cwd)`). It is
+ * only a label inside the package: the receiver recomputes the key from the
+ * local path it maps each workspace to and rewrites the session header's
+ * `cwd`, because DeepSeek Harness groups a session under the project whose
+ * directory the header records.
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { readZip, writeZip } from './zip.js'
+
+export const FORMAT = 'dsh-sync/1'
+
+/** Session header version this plugin can rewrite. */
+const HEADER_VERSION = 4
+
+/**
+ * The harness home that holds sessions, attachments and storages.
+ * @returns Absolute directory.
+ */
+export function dshHome() {
+  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+}
+
+/**
+ * The shared agent-configuration home that holds `skills/`.
+ * @returns Absolute directory.
+ */
+export function agentsHome() {
+  return process.env.DSH_AGENTS_HOME || path.join(os.homedir(), '.agents')
+}
+
+/**
+ * Session directory name for a project path, byte-identical to the
+ * persistence backend's `projectKey`.
+ * @param cwd - Project directory.
+ * @returns A single filesystem-safe segment.
+ */
+export function projectKey(cwd) {
+  if (typeof cwd !== 'string' || cwd.length === 0) throw new Error('cannot encode an empty project path')
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < cwd.length; i++) {
+    const code = cwd.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+      separatorRun = false
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
+}
+
+/**
+ * Read the persisted workspace table without going through a writer.
+ * @returns `{ id, path, title, sessionIds, archivedSessionIds }[]`.
+ */
+export function readWorkspaceTable() {
+  const file = path.join(dshHome(), 'storages', 'workspace.json')
+  if (!fs.existsSync(file)) return []
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const table = parsed?.tables?.workspaces
+  if (table === null || typeof table !== 'object') return []
+  const order = Array.isArray(parsed?.global?.workspaceIds) ? parsed.global.workspaceIds : []
+  const rows = Object.entries(table).map(([id, row]) => ({
+    id,
+    path: typeof row?.path === 'string' ? row.path : '',
+    title: typeof row?.title === 'string' && row.title ? row.title : path.basename(row?.path ?? ''),
+    sessionIds: Array.isArray(row?.sessionIds) ? row.sessionIds.filter((v) => typeof v === 'string') : [],
+    archivedSessionIds: Array.isArray(row?.archivedSessionIds) ? row.archivedSessionIds.filter((v) => typeof v === 'string') : [],
+    createdAt: row?.createdAt,
+    updatedAt: row?.updatedAt,
+  }))
+  rows.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id))
+  return rows
+}
+
+/**
+ * Session directories stored under one project key.
+ * @param dirKey - A `projectKey` result.
+ * @returns `{ id, files: string[], bytes }[]`, or null when the directory is absent.
+ */
+export function listSessionDirs(dirKey) {
+  const root = path.join(dshHome(), 'sessions', dirKey)
+  if (!isDir(root)) return null
+  const out = []
+  for (const id of fs.readdirSync(root)) {
+    const dir = path.join(root, id)
+    if (!isDir(dir)) continue
+    const files = fs.readdirSync(dir).filter((f) => !f.endsWith('.lock') && !f.startsWith('.'))
+    if (files.length === 0) continue
+    let bytes = 0
+    for (const f of files) bytes += fs.statSync(path.join(dir, f)).size
+    out.push({ id, files, bytes })
+  }
+  return out
+}
+
+/**
+ * Workspaces the sender can choose from, in sidebar order.
+ * @returns `{ id, path, title, dirKey, sessionCount, bytes, hasSessions }[]`.
+ */
+export function listWorkspaces() {
+  return readWorkspaceTable().map((row) => {
+    const dirKey = row.path ? projectKey(row.path) : null
+    const sessions = dirKey === null ? null : listSessionDirs(dirKey)
+    return {
+      id: row.id,
+      path: row.path,
+      title: row.title,
+      dirKey,
+      sessionCount: sessions === null ? 0 : sessions.length,
+      bytes: sessions === null ? 0 : sessions.reduce((n, s) => n + s.bytes, 0),
+      hasSessions: sessions !== null && sessions.length > 0,
+    }
+  })
+}
+
+/**
+ * Existing global skill roots and the bundles below each.
+ * @returns `{ root, dir, skills: { name, dir }[] }[]`.
+ */
+export function listSkillRoots() {
+  const candidates = [
+    { root: 'agents', dir: path.join(agentsHome(), 'skills') },
+    { root: 'dsh', dir: path.join(dshHome(), 'skills') },
+  ]
+  return candidates
+    .filter((c) => isDir(c.dir))
+    .map((c) => ({
+      ...c,
+      skills: fs.readdirSync(c.dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() || (e.isFile() && e.name.endsWith('.md')))
+        .map((e) => ({ name: e.name.replace(/\.md$/, ''), dir: path.join(c.dir, e.name), file: e.isFile() }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    }))
+}
+
+/**
+ * Recursively collect files below a directory with their relative paths.
+ * @param dir - Root directory.
+ * @returns `{ rel, data }[]`.
+ */
+function readTree(dir) {
+  const out = []
+  const walk = (current, prefix) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === '.DS_Store' || entry.name === 'node_modules') continue
+      const full = path.join(current, entry.name)
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) walk(full, rel)
+      else if (entry.isFile()) out.push({ rel, data: fs.readFileSync(full) })
+    }
+  }
+  walk(dir, '')
+  return out
+}
+
+/**
+ * Skill entries for a selection.
+ * @param include - Whether to include skills at all.
+ * @returns `{ name, data, mtime? }[]` ZIP entries.
+ */
+function skillEntries(include) {
+  if (!include) return []
+  const entries = []
+  for (const rootInfo of listSkillRoots()) {
+    for (const skill of rootInfo.skills) {
+      if (skill.file) {
+        entries.push({ name: `skills/${rootInfo.root}/${skill.name}.md`, data: fs.readFileSync(skill.dir), deflate: true })
+        continue
+      }
+      for (const file of readTree(skill.dir)) entries.push({ name: `skills/${rootInfo.root}/${skill.name}/${file.rel}`, data: file.data, deflate: true })
+    }
+  }
+  return entries
+}
+
+/**
+ * Attachment entries for a selection.
+ * @param include - Whether to include attachments at all.
+ * @returns ZIP entries under `attachments/`.
+ */
+function attachmentEntries(include) {
+  if (!include) return []
+  const dir = path.join(dshHome(), 'attachments')
+  if (!isDir(dir)) return []
+  return readTree(dir).map((file) => ({ name: `attachments/${file.rel}`, data: file.data }))
+}
+
+/**
+ * Build a package for the given selection.
+ * @param selection - `{ workspaceIds: string[], skills: boolean, attachments: boolean }`.
+ * @returns `{ zip: Buffer, manifest, entries }`.
+ */
+export function buildPackage(selection) {
+  const wanted = new Set(selection.workspaceIds ?? [])
+  const workspaces = []
+  const entries = []
+  const now = Date.now()
+  for (const ws of listWorkspaces()) {
+    if (!wanted.has(ws.id)) continue
+    if (!ws.hasSessions) continue
+    const sessions = listSessionDirs(ws.dirKey)
+    let bytes = 0
+    for (const session of sessions) {
+      for (const file of session.files) {
+        const data = fs.readFileSync(path.join(dshHome(), 'sessions', ws.dirKey, session.id, file))
+        bytes += data.length
+        entries.push({ name: `workspaces/${ws.dirKey}/sessions/${session.id}/${file}`, data })
+      }
+    }
+    const row = readWorkspaceTable().find((r) => r.id === ws.id)
+    const record = {
+      id: ws.id,
+      path: ws.path,
+      title: ws.title,
+      createdAt: row?.createdAt ?? null,
+      updatedAt: row?.updatedAt ?? null,
+      sessionIds: sessions.map((s) => s.id),
+      archivedSessionIds: row?.archivedSessionIds ?? [],
+    }
+    entries.push({ name: `workspaces/${ws.dirKey}/record.json`, data: Buffer.from(JSON.stringify(record)), mtime: now })
+    workspaces.push({ dirKey: ws.dirKey, sourcePath: ws.path, title: ws.title, sessionCount: sessions.length, bytes })
+  }
+  entries.push(...skillEntries(selection.skills !== false), ...attachmentEntries(selection.attachments !== false))
+  const manifest = {
+    format: FORMAT,
+    createdAt: new Date(now).toISOString(),
+    source: { platform: process.platform, hostname: os.hostname(), home: os.homedir() },
+    workspaces,
+    skills: entries.filter((e) => e.name.startsWith('skills/')).length,
+    attachments: entries.filter((e) => e.name.startsWith('attachments/')).length,
+  }
+  entries.push({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest)), mtime: now })
+  return { zip: writeZip(entries), manifest, entries }
+}
+
+/**
+ * Parse a package ZIP into its parts.
+ * @param buffer - The archive.
+ * @returns `{ manifest, workspaces, skills, attachments }`.
+ */
+export function parsePackage(buffer) {
+  const files = readZip(buffer)
+  const manifestBytes = files.get('manifest.json')
+  if (manifestBytes === undefined) throw new Error('not a sync package: manifest.json is missing')
+  let manifest
+  try {
+    manifest = JSON.parse(manifestBytes.toString('utf8'))
+  } catch {
+    throw new Error('not a sync package: manifest.json is not JSON')
+  }
+  if (manifest?.format !== FORMAT) throw new Error(`unsupported package format: ${manifest?.format ?? 'unknown'}`)
+  const workspaces = new Map()
+  const skills = []
+  const attachments = []
+  for (const [name, data] of files) {
+    if (name.startsWith('workspaces/')) {
+      const parts = name.split('/')
+      if (parts.length < 3) continue
+      const dirKey = parts[1]
+      if (!workspaces.has(dirKey)) workspaces.set(dirKey, { dirKey, sourcePath: null, title: dirKey, record: null, sessions: new Map() })
+      const ws = workspaces.get(dirKey)
+      if (parts[2] === 'record.json' && parts.length === 3) {
+        ws.record = JSON.parse(data.toString('utf8'))
+        ws.sourcePath = ws.record.path
+        ws.title = ws.record.title || dirKey
+        continue
+      }
+      if (parts[2] === 'sessions' && parts.length >= 5) {
+        const sessionId = parts[3]
+        if (!ws.sessions.has(sessionId)) ws.sessions.set(sessionId, [])
+        ws.sessions.get(sessionId).push({ file: parts.slice(4).join('/'), data })
+      }
+      continue
+    }
+    if (name.startsWith('skills/')) {
+      const parts = name.split('/')
+      if (parts.length < 3) continue
+      skills.push({ root: parts[1], name: parts[2].replace(/\.md$/, ''), rel: parts.slice(3).join('/'), flat: parts.length === 3 && parts[2].endsWith('.md'), data })
+      continue
+    }
+    if (name.startsWith('attachments/')) attachments.push({ rel: name.slice('attachments/'.length), data })
+  }
+  const declared = Array.isArray(manifest.workspaces) ? manifest.workspaces : []
+  for (const item of declared) {
+    if (typeof item?.dirKey === 'string' && !workspaces.has(item.dirKey)) continue
+    const ws = workspaces.get(item?.dirKey)
+    if (ws && !ws.sourcePath) {
+      ws.sourcePath = item.sourcePath
+      ws.title = item.title || ws.title
+    }
+  }
+  return { manifest, workspaces: [...workspaces.values()], skills, attachments }
+}
+
+/**
+ * Rewrite a session header's `cwd` to a new project path.
+ * @param data - Session log bytes: a Zstandard frame or plain JSONL.
+ * @param file - File name, used for the output name and diagnostics.
+ * @param cwd - The new project directory.
+ * @returns `{ file, data, warnings }`.
+ */
+export function rewriteHeader(data, file, cwd) {
+  const warnings = []
+  const zstd = file.endsWith('.zstd')
+  let text
+  try {
+    text = (zstd ? zlib.zstdDecompressSync(data) : data).toString('utf8')
+  } catch {
+    return { file, data, warnings: [`${file}: not a readable session log; copied unchanged`] }
+  }
+  const newline = text.indexOf('\n')
+  const firstLine = newline < 0 ? text : text.slice(0, newline)
+  let header
+  try {
+    header = JSON.parse(firstLine)
+  } catch {
+    return { file, data, warnings: [`${file}: first line is not a session header; copied unchanged`] }
+  }
+  if (header?.type !== 'session') return { file, data, warnings: [`${file}: unexpected header type; copied unchanged`] }
+  if (header.version !== HEADER_VERSION) return { file, data, warnings: [`${file}: header version ${header.version}; copied unchanged`] }
+  if (header.cwd === cwd) return { file, data, warnings: [] }
+  header.cwd = cwd
+  const rest = newline < 0 ? '' : text.slice(newline)
+  const out = Buffer.from(JSON.stringify(header) + rest)
+  return { file, data: zstd ? zlib.zstdCompressSync(out) : out, warnings: [] }
+}
+
+/**
+ * Suggest a local path for an incoming workspace: a registered workspace
+ * whose directory has the same final segment as the sender's.
+ * @param sourcePath - The sender's project path.
+ * @returns A local path, or null.
+ */
+export function suggestLocalPath(sourcePath) {
+  if (!sourcePath) return null
+  const base = sourcePath.split(/[\\/]/).pop()
+  if (!base) return null
+  const match = readWorkspaceTable().find((row) => row.path && path.basename(row.path) === base && isDir(row.path))
+  return match ? match.path : null
+}
+
+/**
+ * Import a parsed package.
+ * @param pkg - Output of {@link parsePackage}.
+ * @param options - `{ mappings: Record<dirKey, localPath|null>, registry?, onProgress?(message) }`.
+ * @returns A report of what was written and skipped.
+ */
+export async function importPackage(pkg, options = {}) {
+  const mappings = options.mappings ?? {}
+  const onProgress = options.onProgress ?? (() => {})
+  const report = { workspaces: [], skills: { added: 0, skipped: 0 }, attachments: { added: 0, skipped: 0 }, warnings: [] }
+  const sessionsRoot = path.join(dshHome(), 'sessions')
+  for (const ws of pkg.workspaces) {
+    const target = mappings[ws.dirKey]
+    if (target === null || target === undefined) {
+      report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target: null, skipped: true, sessions: 0, existing: 0 })
+      continue
+    }
+    if (!path.isAbsolute(target)) throw new Error(`not an absolute path: ${target}`)
+    if (!isDir(target)) throw new Error(`directory does not exist: ${target}`)
+    const localKey = projectKey(target)
+    const projectDir = path.join(sessionsRoot, localKey)
+    fs.mkdirSync(projectDir, { recursive: true })
+    let written = 0
+    let existing = 0
+    onProgress(`${ws.title}: ${ws.sessions.size} sessions`)
+    for (const [sessionId, files] of ws.sessions) {
+      const sessionDir = path.join(projectDir, sessionId)
+      if (isDir(sessionDir) && fs.readdirSync(sessionDir).some((f) => f.startsWith('session.v'))) {
+        existing += 1
+        continue
+      }
+      fs.mkdirSync(sessionDir, { recursive: true })
+      for (const file of files) {
+        if (file.file.includes('..') || path.isAbsolute(file.file)) throw new Error(`unsafe entry name: ${file.file}`)
+        const result = rewriteHeader(file.data, file.file, target)
+        report.warnings.push(...result.warnings)
+        fs.writeFileSync(path.join(sessionDir, result.file), result.data)
+      }
+      written += 1
+    }
+    let registered = false
+    const registry = options.registry
+    if (registry !== null && registry !== undefined && written > 0) {
+      try {
+        await registry.create(target, ws.title)
+        registered = true
+      } catch (error) {
+        report.warnings.push(`${ws.title}: workspace not registered (${error?.message ?? String(error)}); add the folder in the sidebar`)
+      }
+    }
+    report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target, localKey, skipped: false, sessions: written, existing, registered })
+  }
+  const skillTargets = { agents: path.join(agentsHome(), 'skills'), dsh: path.join(dshHome(), 'skills') }
+  const bySkill = new Map()
+  for (const skill of pkg.skills) {
+    if (!bySkill.has(skill.root)) bySkill.set(skill.root, new Map())
+    const root = bySkill.get(skill.root)
+    if (!root.has(skill.name)) root.set(skill.name, [])
+    root.get(skill.name).push(skill)
+  }
+  for (const [root, skills] of bySkill) {
+    const rootDir = skillTargets[root]
+    if (rootDir === undefined) {
+      report.warnings.push(`unknown skill root: ${root}`)
+      continue
+    }
+    for (const [name, files] of skills) {
+      if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+        report.warnings.push(`skipped skill with unsafe name: ${name}`)
+        continue
+      }
+      const flat = files[0].flat
+      const target = path.join(rootDir, flat ? `${name}.md` : name)
+      if (fs.existsSync(target)) {
+        report.skills.skipped += 1
+        continue
+      }
+      if (!flat) fs.mkdirSync(target, { recursive: true })
+      for (const file of files) {
+        if (file.rel.includes('..') || path.isAbsolute(file.rel)) throw new Error(`unsafe entry name: ${file.rel}`)
+        const dest = flat ? target : path.join(target, file.rel)
+        fs.mkdirSync(path.dirname(dest), { recursive: true })
+        fs.writeFileSync(dest, file.data)
+      }
+      report.skills.added += 1
+    }
+  }
+  const attachmentsDir = path.join(dshHome(), 'attachments')
+  for (const file of pkg.attachments) {
+    if (file.rel.includes('..') || path.isAbsolute(file.rel)) throw new Error(`unsafe entry name: ${file.rel}`)
+    const dest = path.join(attachmentsDir, file.rel)
+    if (fs.existsSync(dest)) {
+      report.attachments.skipped += 1
+      continue
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    fs.writeFileSync(dest, file.data)
+    report.attachments.added += 1
+  }
+  return report
+}
+
+/**
+ * Whether a path is an existing directory.
+ * @param p - Path to test.
+ */
+function isDir(p) {
+  try {
+    return fs.statSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Human-readable byte count.
+ * @param n - Bytes.
+ * @returns For example `1.2 MB`.
+ */
+export function formatBytes(n) {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}

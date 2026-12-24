@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "LAN sync",
+    "description": "Send workspace sessions, global skills and attachments between DeepSeek Harness devices on the same local network (like LocalSend), or export and import them as a ZIP. Nothing is written until the receiving device accepts; sessions and skills that already exist on the target are never overwritten.",
+    "detail": "README.md"
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-sync
+      name: '@local/dsh-sync'
+      config: {}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "局域网同步",
+    "description": "在同一局域网的 DeepSeek Harness 设备之间直接发送工作区的会话记录、全局 skill 和附件（类似 LocalSend），也可以导出或导入 ZIP 文件。接收端确认后才会写入；已在目标设备存在的会话和 skill 不会被覆盖。",
+    "detail": "README.md"
+  }
+}
