@@ -104,6 +104,9 @@ window.__ModuleLoader__.load({
       'check.missing': '目录不存在，请核对路径',
       'check.not-absolute': '需要完整的绝对路径',
       'check.not-directory': '这是一个文件，不是文件夹',
+      'check.refused': '不能创建这个位置：{message}',
+      'check.create': '创建此文件夹',
+      'check.creating': '正在创建…',
       'check.fix-hint': '提示：可以直接粘贴资源管理器「复制文件地址」的结果，引号会自动去掉。',
       'error.busy': '对方正在传输另一个同步，等它结束再试。',
       'error.declined': '对方拒绝了这次同步。',
@@ -190,6 +193,9 @@ window.__ModuleLoader__.load({
       'check.missing': 'The folder does not exist; check the path',
       'check.not-absolute': 'A full absolute path is required',
       'check.not-directory': 'This is a file, not a folder',
+      'check.refused': 'Cannot create this location: {message}',
+      'check.create': 'Create this folder',
+      'check.creating': 'Creating…',
       'check.fix-hint': 'Tip: paste the path as copied by the file manager; surrounding quotes are removed automatically.',
       'error.busy': 'The other device is transferring another sync; try again when it finishes.',
       'error.declined': 'The other device declined this sync.',
@@ -780,6 +786,23 @@ window.__ModuleLoader__.load({
        */
       function PathCheck({ path, skip, onStatus, t }) {
         const [check, setCheck] = useState(null)
+        const [creating, setCreating] = useState(false)
+        /**
+         * Create the missing folder on the user's explicit click, then re-check.
+         */
+        async function createFolder() {
+          setCreating(true)
+          try {
+            const result = await api('mkdir-path', { path: normalized })
+            setCheck(result)
+            onStatus(result.ok === true)
+          } catch (error) {
+            setCheck({ ok: false, reason: 'refused', message: String(error?.message ?? error) })
+            onStatus(false)
+          } finally {
+            setCreating(false)
+          }
+        }
         const normalized = normalizePath(path)
         useEffect(() => {
           if (skip) { setCheck(null); onStatus(true); return undefined }
@@ -802,8 +825,15 @@ window.__ModuleLoader__.load({
         const text = check === null ? t('check.checking')
           : check.status === 'checking' ? t('check.checking')
             : check.ok ? fmt(t('check.ok.realpath'), { path: check.realpath && check.realpath !== normalized ? check.realpath : normalized })
-              : fmt(t(`check.${check.reason ?? 'missing'}`))
-        return h('div', { style: { fontSize: 11, marginTop: 3, color, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: text }, text)
+              : check.reason === 'refused' ? fmt(t('check.refused'), { message: check.message ?? '' })
+                : fmt(t(`check.${check.reason ?? 'missing'}`))
+        const canCreate = check !== null && check.status !== 'checking' && check.ok === false && check.reason === 'missing'
+        return h('div', { style: { fontSize: 11, marginTop: 3, color, display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' } },
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: text }, text),
+          canCreate ? h('button', {
+            type: 'button', disabled: creating, onClick: createFolder,
+            style: { ...buttonStyle, fontSize: 11, lineHeight: '16px', padding: '1px 8px', flex: 'none' },
+          }, creating ? t('check.creating') : t('check.create')) : null)
       }
 
       /**

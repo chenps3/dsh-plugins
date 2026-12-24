@@ -14,6 +14,7 @@ const cleanups = []
 let currentComponent = null
 let currentKey = null
 let hookIndex = 0
+let forcePoll = false
 const hookMemory = new Map()
 const hookKey = () => `${currentComponent?.name ?? 'anon'}:${hookIndex++}:${currentKey ?? ''}`
 const React = {
@@ -28,7 +29,17 @@ const React = {
     if (!hookMemory.has(key)) hookMemory.set(key, typeof init === 'function' ? init() : init)
     return [hookMemory.get(key), (value) => { hookMemory.set(key, typeof value === 'function' ? value(hookMemory.get(key)) : value) }]
   },
-  useEffect(fn) { hookIndex++; const c = fn(); if (typeof c === 'function') cleanups.push(c) },
+  useEffect(fn, deps) {
+    const key = hookKey()
+    const last = hookMemory.get(key)
+    const changed = !Array.isArray(deps) || last === undefined || deps.length !== last.length || deps.some((d, i) => !Object.is(d, last[i]))
+    // Components stay mounted across renders, as in React; only the poller's
+    // effect is re-run on demand so each render refreshes the Host snapshot.
+    if (!changed && !(forcePoll && currentComponent?.name === 'FootEntry')) return
+    hookMemory.set(key, deps ?? null)
+    const c = fn()
+    if (typeof c === 'function') cleanups.push({ owner: currentComponent?.name, fn: c })
+  },
   useRef() { const key = hookKey(); if (!hookMemory.has(key)) hookMemory.set(key, { current: null }); return hookMemory.get(key) },
 }
 const registered = []
@@ -41,11 +52,12 @@ const ctx = {
   },
 }
 /** Route mocks: `GET state` answers `nextState`; the rest record their body. */
-const mocks = { nextState: null, calls: [], checked: [] }
+const mocks = { nextState: null, calls: [], checked: [], made: [] }
 async function routeFetch(url, init = {}) {
   mocks.calls.push({ url, method: init.method ?? 'GET', body: init.body === undefined ? undefined : typeof init.body === 'string' ? JSON.parse(init.body) : '[bytes]' })
   if (url.endsWith('/state')) return { ok: true, status: 200, text: async () => JSON.stringify(mocks.nextState), blob: async () => ({}) }
   if (url.endsWith('/check-path')) { const path = JSON.parse(init.body).path; mocks.checked.push(path); return { ok: true, status: 200, text: async () => JSON.stringify(path === '/missing' ? { target: path, ok: false, reason: 'missing' } : { target: path, ok: true, realpath: path }) } }
+  if (url.endsWith('/mkdir-path')) { const path = JSON.parse(init.body).path; mocks.made.push(path); return { ok: true, status: 200, text: async () => JSON.stringify({ target: path, ok: true, realpath: path, created: true }) } }
   if (url.endsWith('/import')) return { ok: true, status: 200, text: async () => JSON.stringify({ offerId: 'local-1', manifest, workspaces: offerWs.map((w) => ({ ...w, suggested: 'C:\\suggested' })) }) }
   return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, started: true, device: { id: 'manual-1' }, report }), blob: async () => ({}) }
 }
@@ -101,23 +113,28 @@ const stateOf = (extra) => ({ me, devices: [device], workspaces, skills: [{ root
  * @param label - Test label.
  */
 async function render(label) {
-  cleanups.splice(0).forEach((fn) => fn())
   calls = 0
-  walk(bySlot['sidebar.footer.action']({ wide: true }), (k) => k)
-  walk(bySlot['sidebar.footer.action']({ wide: false }), (k) => k)
+  // Unmount the pill first so the poller restarts and reads a fresh snapshot.
+  for (let i = cleanups.length - 1; i >= 0; i--) if (cleanups[i].owner == null || cleanups[i].owner === 'FootEntry') { cleanups.splice(i, 1)[0].fn() }
+  forcePoll = true
+  walk({ type: bySlot['sidebar.footer.action'], props: { wide: true }, key: 'pill-wide', children: [] }, (k) => k)
+  walk({ type: bySlot['sidebar.footer.action'], props: { wide: false }, key: 'pill-rail', children: [] }, (k) => k)
+  forcePoll = false
   await tick()
-  const elements = walk(bySlot['shell.overlay']({}), (k) => k)
+  walk({ type: bySlot['shell.overlay'], props: {}, key: 'overlay', children: [] }, (k) => k)
+  await tick()
+  const elements = walk({ type: bySlot['shell.overlay'], props: {}, key: 'overlay', children: [] }, (k) => k)
   console.log(`${label}: ${elements.length} elements, last fetch ${mocks.calls.at(-1)?.url}`)
   return elements
 }
-/** Render twice so state set by an effect during the first pass shows up, as a real re-render would. */
-async function settle(label) { await render(label); return render(label + ' (settle)') }
+/** Extra passes without remounting, for state an effect sets during a pass. */
+async function settle(label) { await render(label); await tick(); return walk(bySlot['shell.overlay']({}), (k) => k) }
 const find = (elements, predicate) => elements.find(predicate)
 const byText = (elements, text) => elements.find((e) => typeof e.type === 'string' && e.children.includes(text))
 
 // 1. host unreachable (open the dialog once by clicking the pill, as a user would)
 sandbox.fetch = async () => ({ ok: false, status: 500, text: async () => 'boom' })
-const pill = walk(bySlot['sidebar.footer.action']({ wide: true }), (k) => k).find((e) => e.type === 'button'); if (typeof pill.onClick !== 'function' && typeof pill.props.onClick !== 'function') throw new Error('pill has no onClick: ' + Object.keys(pill.props).join(',')); (pill.onClick ?? pill.props.onClick)()
+const pill = walk({ type: bySlot['sidebar.footer.action'], props: { wide: true }, key: 'pill-wide', children: [] }, (k) => k).find((e) => e.type === 'button'); if (typeof pill.onClick !== 'function' && typeof pill.props.onClick !== 'function') throw new Error('pill has no onClick: ' + Object.keys(pill.props).join(',')); (pill.onClick ?? pill.props.onClick)()
 let el = await render('host error')
 if (!find(el, (e) => e.props.role === 'alert')) throw new Error('missing error alert')
 sandbox.fetch = routeFetch
@@ -187,14 +204,23 @@ el = await settle('offer checked')
 if (byText(el, 'accept').props.disabled !== false) throw new Error('accept must be enabled once the suggested path checks out: ' + JSON.stringify(mocks.checked))
 // a pasted path with quotes is cleaned up on blur
 pathInputs[0].props.onBlur({ target: { value: '"D:\\code\\ChronoSub"' } })
-await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('after blur')
+await render('after blur (arm)'); await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('after blur')
 if (el.filter((e) => e.type === 'input' && e.props.placeholder === 'mapping.placeholder')[0].props.value !== 'D:\\code\\ChronoSub') throw new Error('quotes not stripped on blur')
-await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('rechecked')
+await render('rechecked (arm)'); await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('rechecked')
 if (byText(el, 'accept').props.disabled !== false || !mocks.checked.includes('D:\\code\\ChronoSub')) throw new Error('accept must re-enable after the normalized path is checked: ' + JSON.stringify(mocks.checked))
+// a missing folder offers an explicit Create button instead of creating silently
+el.filter((e) => e.type === 'input' && e.props.placeholder === 'mapping.placeholder')[0].props.onInput({ target: { value: '/missing' } })
+await render('missing path (arm)'); await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('missing path')
+if (!byText(el, 'check.missing') || byText(el, 'accept').props.disabled !== true) throw new Error('missing path must block accept and explain why')
+const createButton = byText(el, 'check.create')
+if (!createButton) throw new Error('create button missing')
+createButton.props.onClick()
+await new Promise((r) => setTimeout(r, 50)); await tick(); el = await settle('after create')
+if (byText(el, 'accept').props.disabled !== false || !mocks.made.includes('/missing')) throw new Error('accept must enable after the explicit create')
 byText(el, 'accept').props.onClick()
 await tick()
 const acceptCall = mocks.calls.filter((c) => c.url.endsWith('/accept')).at(-1)
-if (!acceptCall || acceptCall.body.offerId !== 'o1' || acceptCall.body.mappings['--x--'] !== 'D:\\code\\ChronoSub' || acceptCall.body.mappings['--z--'] !== null) throw new Error('accept mappings wrong: ' + JSON.stringify(acceptCall?.body))
+if (!acceptCall || acceptCall.body.offerId !== 'o1' || acceptCall.body.mappings['--x--'] !== '/missing' || acceptCall.body.mappings['--z--'] !== null) throw new Error('accept mappings wrong: ' + JSON.stringify(acceptCall?.body))
 
 // 6. offer progress, failure, and report
 for (const [status, expect] of [['accepted', 'status.accepted'], ['importing', 'status.importing'], ['failed', 'status.failed']]) {
@@ -219,7 +245,7 @@ await tick(); el = await render('zip preview')
 if (!byText(el, 'offer.title') || !byText(el, 'apply') || !byText(el, 'cancel')) throw new Error('zip preview form missing')
 if (byText(el, 'apply').props.disabled !== true) throw new Error('apply must wait for a valid path')
 find(el, (e) => e.type === 'input' && e.props.placeholder === 'mapping.placeholder').props.onInput({ target: { value: 'D:\\code\\ChronoSub' } })
-await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('zip path typed')
+await render('zip path (arm)'); await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('zip path typed')
 if (byText(el, 'apply').props.disabled !== false) throw new Error('apply must enable after the path checks out')
 byText(el, 'apply').props.onClick()
 await tick(); el = await render('zip applied')
@@ -227,5 +253,5 @@ const applyCall = mocks.calls.filter((c) => c.url.endsWith('/import-apply')).at(
 if (!applyCall || applyCall.body.mappings['--x--'] !== 'D:\\code\\ChronoSub') throw new Error('import-apply mappings wrong')
 if (!byText(el, 'report.title')) throw new Error('import report missing')
 
-cleanups.splice(0).forEach((fn) => fn())
+cleanups.splice(0).forEach((c) => c.fn())
 console.log('ALL CLIENT SMOKE TESTS PASSED')

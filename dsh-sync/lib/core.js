@@ -387,6 +387,32 @@ export function describeTarget(raw) {
 }
 
 /**
+ * Create a missing target folder when the user asks for it explicitly.
+ * Filesystem roots, the user's home and parents of an existing file are
+ * refused: a typo must not quietly scatter folders over the disk.
+ * @param raw - The raw input.
+ * @returns The same shape as {@link describeTarget}, with `created: true`
+ *   when this call made the directory.
+ */
+export function ensureTarget(raw) {
+  const checked = describeTarget(raw)
+  if (checked.ok) return { ...checked, created: false }
+  if (checked.reason !== 'missing') return checked
+  const target = checked.target
+  const rootLike = target === '/' || target === '\\' || /^[A-Za-z]:[\\/]?$/.test(target) || /^\\\\[^\\]*\\[^\\]*$/.test(target)
+  const home = os.homedir()
+  if (rootLike || target === home || target === home.replace(/\\/g, '/')) {
+    return { target, ok: false, reason: 'refused', message: 'refusing to create a filesystem root or the home directory' }
+  }
+  try {
+    fs.mkdirSync(target, { recursive: true })
+  } catch (error) {
+    return { target, ok: false, reason: 'refused', message: error?.message ?? String(error) }
+  }
+  return { ...describeTarget(target), created: true }
+}
+
+/**
  * Suggest a local path for an incoming workspace: a registered workspace
  * whose directory has the same final segment as the sender's.
  * @param sourcePath - The sender's project path.

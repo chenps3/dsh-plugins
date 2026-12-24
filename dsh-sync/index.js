@@ -14,7 +14,7 @@
  * `workspaceRegistry.create`, which returns an existing project unchanged.
  */
 import crypto from 'node:crypto'
-import { buildPackage, describeTarget, importPackage, listSkillRoots, listWorkspaces, parsePackage, suggestLocalPath } from './lib/core.js'
+import { buildPackage, describeTarget, ensureTarget, importPackage, listSkillRoots, listWorkspaces, parsePackage, suggestLocalPath } from './lib/core.js'
 import { PROTO, deviceIdentity, startLan } from './lib/lan.js'
 
 /** Row config defaults; every field can be overridden in the profile patch. */
@@ -251,6 +251,14 @@ export function apply(ctx, config = {}) {
       fetch: async (request) => {
         const body = await jsonBody(request)
         return jsonResponse(describeTarget(body.path ?? ''))
+      },
+    },
+
+    'mkdir-path': {
+      methods: ['POST'],
+      fetch: async (request) => {
+        const body = await jsonBody(request)
+        return jsonResponse(ensureTarget(body.path ?? ''))
       },
     },
 

@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
-import { buildPackage, describeTarget, importPackage, listWorkspaces, normalizeTarget, parsePackage, projectKey, readWorkspaceTable, rewriteHeader } from '../lib/core.js'
+import { buildPackage, describeTarget, ensureTarget, importPackage, listWorkspaces, normalizeTarget, parsePackage, projectKey, readWorkspaceTable, rewriteHeader } from '../lib/core.js'
 import { crc32, readZip, writeZip } from '../lib/zip.js'
 
 const eq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`) }
@@ -30,6 +30,16 @@ eq(describeTarget('"/tmp"').ok, true, 'quoted existing dir resolves')
 eq(describeTarget('/definitely/not/here').reason, 'missing', 'missing dir')
 eq(describeTarget('relative/x').reason, 'not-absolute', 'relative path')
 console.log('normalize ok')
+
+// explicit creation: a missing nested folder is created on request, roots and paths under a file are refused
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sync-ensure-'))
+const made = ensureTarget(path.join(scratch, 'a', 'b', 'proj'))
+eq(made.ok, true, 'created ok'); eq(made.created, true, 'created flag'); ok(fs.existsSync(path.join(scratch, 'a', 'b', 'proj')), 'nested dir exists')
+eq(ensureTarget(path.join(scratch, 'a', 'b', 'proj')).created, false, 'existing dir not re-created')
+fs.writeFileSync(path.join(scratch, 'file'), 'x')
+eq(ensureTarget(path.join(scratch, 'file', 'sub')).reason, 'refused', 'path under a file refused')
+eq(ensureTarget('relative/dir').reason, 'not-absolute', 'relative refused before any mkdir')
+console.log('ensure ok')
 
 // zip round trip, stored and deflated (deflate via a hand-made entry is covered by readZip path 8 using zlib deflateRaw)
 const entries = [{ name: 'a/b.txt', data: Buffer.from('hello') }, { name: '中文.json', data: Buffer.from('{"x":1}') }]
