@@ -12,15 +12,16 @@ const cleanups = []
 // Hook memory keyed by component name + hook index: components of one type
 // render once per pass here, except the stateless Row.
 let currentComponent = null
+let currentKey = null
 let hookIndex = 0
 const hookMemory = new Map()
-const hookKey = () => `${currentComponent?.name ?? 'anon'}:${hookIndex++}`
+const hookKey = () => `${currentComponent?.name ?? 'anon'}:${hookIndex++}:${currentKey ?? ''}`
 const React = {
   Fragment: Symbol('Fragment'),
   createElement(type, props, ...children) {
     calls += 1
     if (calls > 200000) throw new Error('render runaway')
-    return { type, props: props ?? {}, children: children.filter((c) => c !== null && c !== false) }
+    return { type, props: props ?? {}, key: props?.key ?? null, children: children.filter((c) => c !== null && c !== false) }
   },
   useState(init) {
     const key = hookKey()
@@ -40,10 +41,11 @@ const ctx = {
   },
 }
 /** Route mocks: `GET state` answers `nextState`; the rest record their body. */
-const mocks = { nextState: null, calls: [] }
+const mocks = { nextState: null, calls: [], checked: [] }
 async function routeFetch(url, init = {}) {
   mocks.calls.push({ url, method: init.method ?? 'GET', body: init.body === undefined ? undefined : typeof init.body === 'string' ? JSON.parse(init.body) : '[bytes]' })
   if (url.endsWith('/state')) return { ok: true, status: 200, text: async () => JSON.stringify(mocks.nextState), blob: async () => ({}) }
+  if (url.endsWith('/check-path')) { const path = JSON.parse(init.body).path; mocks.checked.push(path); return { ok: true, status: 200, text: async () => JSON.stringify(path === '/missing' ? { target: path, ok: false, reason: 'missing' } : { target: path, ok: true, realpath: path }) } }
   if (url.endsWith('/import')) return { ok: true, status: 200, text: async () => JSON.stringify({ offerId: 'local-1', manifest, workspaces: offerWs.map((w) => ({ ...w, suggested: 'C:\\suggested' })) }) }
   return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, started: true, device: { id: 'manual-1' }, report }), blob: async () => ({}) }
 }
@@ -73,7 +75,7 @@ function walk(node, t, out = []) {
   if (node === null || node === undefined || typeof node === 'boolean') return out
   if (Array.isArray(node)) { for (const n of node) walk(n, t, out); return out }
   if (typeof node !== 'object') { if (typeof node !== 'string' && typeof node !== 'number') throw new Error('bad child ' + String(node)); return out }
-  if (typeof node.type === 'function') { const prev = currentComponent; currentComponent = node.type; hookIndex = 0; const rendered = node.type({ ...node.props, t }); currentComponent = prev; walk(rendered, t, out); return out }
+  if (typeof node.type === 'function') { const prev = currentComponent; const prevKey = currentKey; currentComponent = node.type; currentKey = node.key; hookIndex = 0; const rendered = node.type({ ...node.props, t }); currentComponent = prev; currentKey = prevKey; walk(rendered, t, out); return out }
   if (typeof node.type !== 'string' && typeof node.type !== 'symbol') throw new Error('unknown element type ' + String(node.type))
   out.push(node)
   for (const c of node.children) walk(c, t, out)
@@ -108,6 +110,8 @@ async function render(label) {
   console.log(`${label}: ${elements.length} elements, last fetch ${mocks.calls.at(-1)?.url}`)
   return elements
 }
+/** Render twice so state set by an effect during the first pass shows up, as a real re-render would. */
+async function settle(label) { await render(label); return render(label + ' (settle)') }
 const find = (elements, predicate) => elements.find(predicate)
 const byText = (elements, text) => elements.find((e) => typeof e.type === 'string' && e.children.includes(text))
 
@@ -156,7 +160,7 @@ if (!addCall || addCall.body.address !== '10.0.0.9' || addCall.body.port !== 400
 
 // 4. waiting / failed / done statuses on the send tab
 for (const [status, expect] of [['waiting', 'status.waiting'], ['uploading', 'status.uploading'], ['failed', 'status.failed'], ['done', 'report.title']]) {
-  mocks.nextState = stateOf({ send: { status, detail: {}, error: status === 'failed' ? 'declined on the receiving device' : null, report: status === 'done' ? report : null } })
+  mocks.nextState = stateOf({ send: { status, detail: {}, error: status === 'failed' ? 'a transfer is already in progress' : null, code: status === 'failed' ? 'busy' : null, report: status === 'done' ? report : null } })
   el = await render('send ' + status)
   if (!byText(el, expect)) throw new Error(`status ${status} text missing`)
 }
@@ -173,10 +177,24 @@ el = await render('offer arrives')
 if (!byText(el, 'offer.from') || !byText(el, 'mapping.title') || !byText(el, 'accept') || !byText(el, 'decline')) throw new Error('offer form missing')
 const pathInputs = el.filter((e) => e.type === 'input' && e.props.placeholder === 'mapping.placeholder')
 if (pathInputs[0].props.value !== 'C:\\Users\\me\\ChronoSub' || pathInputs[1].props.value !== '') throw new Error('suggestion prefill wrong: ' + JSON.stringify(pathInputs.map((i) => i.props.value)))
+// An empty, unskipped row blocks Accept until the user decides: tick Skip on the second row
+el = await settle('offer unchecked')
+if (byText(el, 'accept').props.disabled !== true) throw new Error('accept must wait while a row has no path and is not skipped')
+el.filter((e) => e.type === 'input' && e.props.type === 'checkbox').filter((c) => c.props.checked === false)[1].props.onChange({ target: { checked: true } })
+// PathCheck debounces through setTimeout; the fake useEffect runs per render, so wait for the check round trip
+await new Promise((r) => setTimeout(r, 400)); await tick()
+el = await settle('offer checked')
+if (byText(el, 'accept').props.disabled !== false) throw new Error('accept must be enabled once the suggested path checks out: ' + JSON.stringify(mocks.checked))
+// a pasted path with quotes is cleaned up on blur
+pathInputs[0].props.onBlur({ target: { value: '"D:\\code\\ChronoSub"' } })
+await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('after blur')
+if (el.filter((e) => e.type === 'input' && e.props.placeholder === 'mapping.placeholder')[0].props.value !== 'D:\\code\\ChronoSub') throw new Error('quotes not stripped on blur')
+await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('rechecked')
+if (byText(el, 'accept').props.disabled !== false || !mocks.checked.includes('D:\\code\\ChronoSub')) throw new Error('accept must re-enable after the normalized path is checked: ' + JSON.stringify(mocks.checked))
 byText(el, 'accept').props.onClick()
 await tick()
 const acceptCall = mocks.calls.filter((c) => c.url.endsWith('/accept')).at(-1)
-if (!acceptCall || acceptCall.body.offerId !== 'o1' || acceptCall.body.mappings['--x--'] !== 'C:\\Users\\me\\ChronoSub' || acceptCall.body.mappings['--z--'] !== null) throw new Error('accept mappings wrong: ' + JSON.stringify(acceptCall?.body))
+if (!acceptCall || acceptCall.body.offerId !== 'o1' || acceptCall.body.mappings['--x--'] !== 'D:\\code\\ChronoSub' || acceptCall.body.mappings['--z--'] !== null) throw new Error('accept mappings wrong: ' + JSON.stringify(acceptCall?.body))
 
 // 6. offer progress, failure, and report
 for (const [status, expect] of [['accepted', 'status.accepted'], ['importing', 'status.importing'], ['failed', 'status.failed']]) {
@@ -188,15 +206,21 @@ mocks.nextState = stateOf({ pending: { offerId: 'o3', from: 'MacBook', status: '
 el = await render('offer done')
 if (!byText(el, 'report.title') || !byText(el, 'report.warnings') || !byText(el, 'report.restart')) throw new Error('report view missing')
 
-// 7. ZIP import preview then apply
+// 7. the finished offer stays visible as the last result after its slot is released
+mocks.nextState = stateOf({ lastResult: { offerId: 'o3', from: 'MacBook', status: 'done', finishedAt: Date.now(), manifest, workspaces: offerWs, report, error: null } })
+el = await render('last result')
+if (!byText(el, 'lastResult.title') || !byText(el, 'report.title')) throw new Error('last result missing')
+// 8. ZIP import preview then apply
 mocks.nextState = stateOf()
 el = await render('back to idle')
 const fileInput = find(el, (e) => e.type === 'input' && e.props.type === 'file')
 fileInput.props.onChange({ target: { files: [{ arrayBuffer: async () => new ArrayBuffer(8) }], value: '' } })
 await tick(); el = await render('zip preview')
 if (!byText(el, 'offer.title') || !byText(el, 'apply') || !byText(el, 'cancel')) throw new Error('zip preview form missing')
+if (byText(el, 'apply').props.disabled !== true) throw new Error('apply must wait for a valid path')
 find(el, (e) => e.type === 'input' && e.props.placeholder === 'mapping.placeholder').props.onInput({ target: { value: 'D:\\code\\ChronoSub' } })
-await tick(); el = await render('zip path typed')
+await new Promise((r) => setTimeout(r, 400)); await tick(); el = await settle('zip path typed')
+if (byText(el, 'apply').props.disabled !== false) throw new Error('apply must enable after the path checks out')
 byText(el, 'apply').props.onClick()
 await tick(); el = await render('zip applied')
 const applyCall = mocks.calls.filter((c) => c.url.endsWith('/import-apply')).at(-1)

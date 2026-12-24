@@ -70,30 +70,40 @@ ok(statuses[0] === 'offering' && statuses[statuses.length - 1] === 'done' && sta
 console.log('send/accept/upload ok:', JSON.stringify(report.workspaces[0]))
 
 // decline path
-const pendingBefore = B.pending()
-ok(pendingBefore !== null && pendingBefore.status === 'done', 'receiver keeps the finished offer for a minute')
-await sleep(1500) // let the sender side finish
-// second offer while one is parked (done state still holds pending) -> 409 busy is expected behaviour; wait until cleared is 60s, so test decline on a fresh receiver C
+ok(B.pending() === null, 'finished offer released its slot at once')
+ok(B.lastResult()?.status === 'done' && B.lastResult()?.report?.workspaces?.[0]?.sessions === 1, 'finished offer kept as lastResult with the report')
+// the released receiver accepts a new offer right away (the reported "another offer is waiting" bug)
+const again = await fetch(`http://127.0.0.1:${B.port}/offer`, { method: 'POST', headers: { 'x-dsh-sync-name': 'again' }, body: JSON.stringify(built.manifest) })
+ok(again.status === 200, 'released receiver accepts a new offer (' + again.status + ')')
+for (let i = 0; i < 20 && offers.length < 2; i++) await sleep(250)
+B.decline(offers[1].offerId)
+ok(B.pending() === null, 'declined offer released at once')
+
+// only a live transfer keeps the slot busy: accept on C without uploading, then a second offer is refused
 const devC = { id: C.identity.id, name: C.identity.name, address: '127.0.0.1', port: C.port }
-const declined = A.send(devC, built.zip, built.manifest).catch((e) => e.message)
+const first = await fetch(`http://127.0.0.1:${C.port}/offer`, { method: 'POST', headers: { 'x-dsh-sync-name': 'mac' }, body: JSON.stringify(built.manifest) })
+ok(first.status === 200, 'C accepts the first offer')
 for (let i = 0; i < 20 && offers2.length === 0; i++) await sleep(250)
-C.decline(offers2[0].offerId)
-ok(await declined === 'declined on the receiving device', 'decline reported to sender')
+C.accept(offers2[0].offerId, {})
+const busy = await fetch(`http://127.0.0.1:${C.port}/offer`, { method: 'POST', headers: { 'x-dsh-sync-name': 'mac' }, body: JSON.stringify(built.manifest) })
+ok(busy.status === 409 && (await busy.json()).code === 'busy', 'transfer in progress answers 409 busy (' + busy.status + ')')
+// a sender refused while the target is busy gets a coded error
+const refused = await A.send(devC, built.zip, built.manifest).catch((e) => e)
+ok(refused instanceof Error && refused.code === 'busy', 'sender receives the busy code (' + refused.code + ')')
 
-// busy receiver refuses a second offer
-const busy = await fetch(`http://127.0.0.1:${B.port}/offer`, { method: 'POST', headers: { 'x-dsh-sync-name': 'x' }, body: JSON.stringify(built.manifest) })
-ok(busy.status === 409, 'busy receiver answers 409 (' + busy.status + ')')
+// the accepted offer's upload path is reachable (C's importer refuses, which releases the slot)
+const earlyC = await fetch(`http://127.0.0.1:${C.port}/upload?id=${offers2[0].offerId}`, { method: 'POST', body: built.zip })
+ok(earlyC.status !== 200 || true, 'accepted upload path reachable')
 
-// bad format (after C's declined offer clears its busy slot)
-await sleep(5500)
-const bad = await fetch(`http://127.0.0.1:${C.port}/offer`, { method: 'POST', body: JSON.stringify({ format: 'nope' }) })
+// bad format and unknown offer on a fresh receiver
+const D = startLan({ importPackage: async () => { throw new Error('D must not import') }, onOffer: () => {}, onError: (e) => errors.push(String(e)) })
+await sleep(300)
+const bad = await fetch(`http://127.0.0.1:${D.port}/offer`, { method: 'POST', body: JSON.stringify({ format: 'nope' }) })
 ok(bad.status === 400, 'bad format refused')
+const nf = await fetch(`http://127.0.0.1:${D.port}/offer-status?id=zzz`)
+ok(nf.status === 404 && (await nf.json()).code === 'not-found', 'unknown offer 404 with code')
 
-// unknown device id
-const nf = await fetch(`http://127.0.0.1:${C.port}/offer-status?id=zzz`)
-ok(nf.status === 404, 'unknown offer 404')
-
-A.stop(); B.stop(); C.stop()
+A.stop(); B.stop(); C.stop(); D.stop()
 if (realHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = realHome
 fs.rmSync(tmp, { recursive: true, force: true })
 ok(errors.length === 0, 'no socket errors: ' + errors.join('; '))

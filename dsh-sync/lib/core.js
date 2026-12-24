@@ -347,6 +347,46 @@ export function rewriteHeader(data, file, cwd) {
 }
 
 /**
+ * Clean a path the user typed or pasted: trims, drops the quotes Windows
+ * Explorer's "Copy as path" and many drag-and-drop targets add, and removes
+ * a trailing separator while keeping drive roots such as `C:\`.
+ * @param raw - The raw input.
+ * @returns The normalized path.
+ */
+export function normalizeTarget(raw) {
+  let target = String(raw ?? '').trim()
+  if (target.length >= 2 && ((target.startsWith('"') && target.endsWith('"')) || (target.startsWith("'") && target.endsWith("'")))) {
+    target = target.slice(1, -1).trim()
+  }
+  if (target.length > 3 && /[\\/]$/.test(target) && !/^[A-Za-z]:[\\/]$/.test(target)) target = target.replace(/[\\/]+$/, '')
+  return target
+}
+
+/**
+ * Check that a path can receive a workspace.
+ * @param raw - The raw input.
+ * @returns `{ target, ok, reason?, realpath? }`; `reason` is one of
+ *   `empty`, `not-absolute`, `missing`, `not-directory`.
+ */
+export function describeTarget(raw) {
+  const target = normalizeTarget(raw)
+  if (target === '') return { target, ok: false, reason: 'empty' }
+  if (!path.isAbsolute(target)) return { target, ok: false, reason: 'not-absolute' }
+  let stat
+  try {
+    stat = fs.statSync(target)
+  } catch {
+    return { target, ok: false, reason: 'missing' }
+  }
+  if (!stat.isDirectory()) return { target, ok: false, reason: 'not-directory' }
+  let realpath = target
+  try {
+    realpath = fs.realpathSync.native(target)
+  } catch { /* keep the literal path */ }
+  return { target, ok: true, realpath }
+}
+
+/**
  * Suggest a local path for an incoming workspace: a registered workspace
  * whose directory has the same final segment as the sender's.
  * @param sourcePath - The sender's project path.
@@ -372,13 +412,18 @@ export async function importPackage(pkg, options = {}) {
   const report = { workspaces: [], skills: { added: 0, skipped: 0 }, attachments: { added: 0, skipped: 0 }, warnings: [] }
   const sessionsRoot = path.join(dshHome(), 'sessions')
   for (const ws of pkg.workspaces) {
-    const target = mappings[ws.dirKey]
-    if (target === null || target === undefined) {
+    const rawTarget = mappings[ws.dirKey]
+    const target = rawTarget === null || rawTarget === undefined ? null : normalizeTarget(rawTarget)
+    if (target === null || target === '') {
       report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target: null, skipped: true, sessions: 0, existing: 0 })
       continue
     }
-    if (!path.isAbsolute(target)) throw new Error(`not an absolute path: ${target}`)
-    if (!isDir(target)) throw new Error(`directory does not exist: ${target}`)
+    const checked = describeTarget(target)
+    if (!checked.ok) {
+      throw new Error(checked.reason === 'not-absolute' ? `not an absolute path: ${target}`
+        : checked.reason === 'not-directory' ? `not a directory: ${target}`
+          : `directory does not exist: ${target}`)
+    }
     const localKey = projectKey(target)
     const projectDir = path.join(sessionsRoot, localKey)
     fs.mkdirSync(projectDir, { recursive: true })

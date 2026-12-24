@@ -14,7 +14,7 @@
  * `workspaceRegistry.create`, which returns an existing project unchanged.
  */
 import crypto from 'node:crypto'
-import { buildPackage, importPackage, listSkillRoots, listWorkspaces, parsePackage, suggestLocalPath } from './lib/core.js'
+import { buildPackage, describeTarget, importPackage, listSkillRoots, listWorkspaces, parsePackage, suggestLocalPath } from './lib/core.js'
 import { PROTO, deviceIdentity, startLan } from './lib/lan.js'
 
 /** Row config defaults; every field can be overridden in the profile patch. */
@@ -104,10 +104,43 @@ export function apply(ctx, config = {}) {
       workspaces: listWorkspaces(),
       skills: listSkillRoots().map((root) => ({ root: root.root, count: root.skills.length })),
       pending: pending === null ? null : { ...pending, workspaces: describeWorkspaces(pending.manifest) },
+      lastResult: describeResult(lan?.lastResult() ?? null),
       send: state.send,
       lastReport: state.lastReport,
       errors: state.errors.slice(-5),
     }
+  }
+
+  /**
+   * Describe a finished offer for the UI.
+   * @param result - `lastResult()` of the LAN module.
+   */
+  function describeResult(result) {
+    return result === null ? null : { ...result, workspaces: describeWorkspaces(result.manifest) }
+  }
+
+  /**
+   * Refuse mappings that point at nothing, before the offer is accepted, so
+   * the receiving user sees the problem in their own form instead of after a
+   * transfer.
+   * @param mappings - `Record<dirKey, localPath | null>`.
+   * @returns The normalized mappings.
+   */
+  function validateMappings(mappings) {
+    const out = {}
+    for (const [dirKey, raw] of Object.entries(mappings ?? {})) {
+      if (raw === null || raw === undefined) {
+        out[dirKey] = null
+        continue
+      }
+      const checked = describeTarget(raw)
+      if (!checked.ok) {
+        const reason = { empty: 'the path is empty', 'not-absolute': 'the path is not absolute', missing: 'the directory does not exist', 'not-directory': 'the path is not a directory' }[checked.reason]
+        throw new Error(`${reason}: ${checked.target}`)
+      }
+      out[dirKey] = checked.target
+    }
+    return out
   }
 
   /**
@@ -175,7 +208,7 @@ export function apply(ctx, config = {}) {
           },
         }).then(
           () => { state.send = { ...state.send, status: 'done', report: state.send.report ?? state.lastReport?.report ?? null } },
-          (error) => { state.send = { ...state.send, status: 'failed', error: error?.message ?? String(error) } },
+          (error) => { state.send = { ...state.send, status: 'failed', error: error?.message ?? String(error), code: error?.code ?? 'network' } },
         )
         return jsonResponse({ started: true })
       },
@@ -186,7 +219,7 @@ export function apply(ctx, config = {}) {
       fetch: async (request) => {
         const body = await jsonBody(request)
         if (lan === null) throw new Error('not listening')
-        lan.accept(body.offerId, body.mappings ?? {})
+        lan.accept(body.offerId, validateMappings(body.mappings))
         return jsonResponse({ ok: true })
       },
     },
@@ -210,6 +243,14 @@ export function apply(ctx, config = {}) {
         const port = Number(body.port)
         if (!Number.isInteger(port) || port <= 0 || port > 0xffff) throw new Error('enter the port the other device shows')
         return jsonResponse({ device: await lan.addDevice(body.address.trim(), port) })
+      },
+    },
+
+    'check-path': {
+      methods: ['POST'],
+      fetch: async (request) => {
+        const body = await jsonBody(request)
+        return jsonResponse(describeTarget(body.path ?? ''))
       },
     },
 

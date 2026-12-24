@@ -124,9 +124,19 @@ function request(device, method, pathname, body, extraHeaders = {}) {
 }
 
 /**
+ * An error carrying a stable code the Client can translate.
+ * @param code - Stable reason code.
+ * @param message - Fallback text.
+ * @returns The error.
+ */
+function failure(code, message) {
+  return Object.assign(new Error(message), { code })
+}
+
+/**
  * Start discovery, the receiver listener, and return the sender API.
  * @param options - `{ info: object, importPackage: async (pkg, mappings, onProgress) => report, onError: (error) => void }`.
- * @returns `{ id, port, devices, pending, accept, decline, send, stop }`.
+ * @returns `{ id, port, devices, pending, lastResult, accept, decline, send, stop }`.
  */
 export function startLan(options) {
   const identity = deviceIdentity()
@@ -136,6 +146,8 @@ export function startLan(options) {
   let stopped = false
   let pending = null
   let pendingTimer = null
+  /** The last finished offer (done or failed), kept for the UI until the next offer. */
+  let lastResult = null
   const announce = { proto: PROTO, format: FORMAT, id: identity.id, name: identity.name, platform: identity.platform, port: 0 }
 
   // ---- Receiver -------------------------------------------------------------
@@ -148,10 +160,14 @@ export function startLan(options) {
         return
       }
       if (req.method === 'POST' && url.pathname === '/offer') {
-        if (pending !== null) {
-          json(res, 409, { error: 'busy', message: 'another offer is waiting' })
+        // Only a live transfer blocks a new offer. A waiting, declined, expired
+        // or failed offer is replaced: the sender may be retrying right away,
+        // and a stuck slot must never keep the device busy.
+        if (pending !== null && (pending.status === 'accepted' || pending.status === 'importing')) {
+          json(res, 409, { error: 'busy', code: 'busy', message: 'a transfer is already in progress; try again in a moment' })
           return
         }
+        clearTimeout(pendingTimer)
         const body = await readBody(req, 4 * 1024 * 1024)
         const manifest = JSON.parse(body.toString('utf8'))
         if (manifest?.format !== FORMAT) {
@@ -162,7 +178,7 @@ export function startLan(options) {
         const offerId = crypto.randomBytes(16).toString('hex')
         pending = { offerId, from, manifest, status: 'pending', mappings: null, report: null, error: null, receivedAt: Date.now() }
         pendingTimer = setTimeout(() => {
-          if (pending?.offerId === offerId && pending.status === 'pending') pending.status = 'expired'
+          if (pending?.offerId === offerId && pending.status === 'pending') pending = null
         }, OFFER_TTL_MS)
         options.onOffer?.(view(pending))
         json(res, 200, { offerId })
@@ -171,7 +187,7 @@ export function startLan(options) {
       if (req.method === 'GET' && url.pathname === '/offer-status') {
         const offer = pending !== null && pending.offerId === url.searchParams.get('id') ? pending : null
         if (offer === null) {
-          json(res, 404, { error: 'not-found' })
+          json(res, 404, { error: 'not-found', code: 'not-found' })
           return
         }
         json(res, 200, { status: offer.status, report: offer.report, error: offer.error })
@@ -180,7 +196,7 @@ export function startLan(options) {
       if (req.method === 'POST' && url.pathname === '/upload') {
         const offer = pending !== null && pending.offerId === url.searchParams.get('id') ? pending : null
         if (offer === null || offer.status !== 'accepted') {
-          json(res, 409, { error: 'not-accepted', message: 'the offer was not accepted' })
+          json(res, 409, { error: 'not-accepted', code: 'not-accepted', message: 'the offer was not accepted' })
           return
         }
         offer.status = 'importing'
@@ -194,8 +210,11 @@ export function startLan(options) {
           offer.error = error?.message ?? String(error)
           json(res, 500, { status: 'failed', error: offer.error })
         } finally {
+          // Release the slot at once; the result stays visible through lastResult.
           clearTimeout(pendingTimer)
-          setTimeout(() => { if (pending?.offerId === offer.offerId) pending = null }, 60_000)
+          offer.finishedAt = Date.now()
+          lastResult = view(offer)
+          pending = null
         }
         return
       }
@@ -297,6 +316,7 @@ export function startLan(options) {
       progress: offer.progress ?? null,
       report: offer.report,
       error: offer.error,
+      finishedAt: offer.finishedAt ?? null,
     }
   }
 
@@ -309,6 +329,8 @@ export function startLan(options) {
     /** Devices seen in the last twelve seconds. */
     devices() { return [...devices.values()].sort((a, b) => a.name.localeCompare(b.name)) },
     pending() { return view(pending) },
+    /** The last finished offer, or null. */
+    lastResult() { return lastResult },
 
     /**
      * Add a device by address for networks where discovery is blocked. It
@@ -347,10 +369,9 @@ export function startLan(options) {
      * @param offerId - Offer to answer.
      */
     decline(offerId) {
-      if (pending === null || pending.offerId !== offerId) return
-      pending.status = 'declined'
+      if (pending === null || pending.offerId !== offerId || pending.status !== 'pending') return
       clearTimeout(pendingTimer)
-      setTimeout(() => { if (pending?.offerId === offerId) pending = null }, 5000)
+      pending = null
     },
 
     /**
@@ -366,26 +387,26 @@ export function startLan(options) {
       onStatus('offering')
       const offer = await request(device, 'POST', '/offer', manifest, { 'x-dsh-sync-name': identity.name })
       if (offer.status !== 200 || typeof offer.json?.offerId !== 'string') {
-        throw new Error(offer.json?.message ?? `the device refused the offer (HTTP ${offer.status})`)
+        throw failure(offer.json?.code ?? 'refused', offer.json?.message ?? `the device refused the offer (HTTP ${offer.status})`)
       }
       const { offerId } = offer.json
       const deadline = Date.now() + OFFER_TTL_MS
       while (true) {
         await new Promise((resolve) => setTimeout(resolve, POLL_MS))
-        if (stopped) throw new Error('sync stopped')
+        if (stopped) throw failure('stopped', 'sync stopped')
         const status = await request(device, 'GET', `/offer-status?id=${encodeURIComponent(offerId)}`)
-        if (status.status === 404) throw new Error('the device no longer knows this offer')
+        if (status.status === 404) throw failure('not-found', 'the device no longer knows this offer')
         if (status.status !== 200) continue
         const state = status.json?.status
-        if (state === 'declined') throw new Error('declined on the receiving device')
-        if (state === 'expired') throw new Error('no answer on the receiving device; try again')
+        if (state === 'declined') throw failure('declined', 'declined on the receiving device')
+        if (state === 'expired') throw failure('expired', 'no answer on the receiving device; try again')
         if (state === 'accepted') break
         if (state === 'pending') onStatus('waiting')
-        if (Date.now() > deadline) throw new Error('no answer on the receiving device; try again')
+        if (Date.now() > deadline) throw failure('timeout', 'no answer on the receiving device; try again')
       }
       onStatus('uploading')
       const upload = await request(device, 'POST', `/upload?id=${encodeURIComponent(offerId)}`, zip)
-      if (upload.status !== 200) throw new Error(upload.json?.error ?? upload.json?.message ?? `upload failed (HTTP ${upload.status})`)
+      if (upload.status !== 200) throw failure(upload.json?.code ?? 'upload-failed', upload.json?.error ?? upload.json?.message ?? `upload failed (HTTP ${upload.status})`)
       onStatus('done', upload.json.report)
       return upload.json.report
     },

@@ -98,6 +98,21 @@ window.__ModuleLoader__.load({
       'error': '出错：{message}',
       'error.generic': '操作失败',
       'expired': '预览已过期，请重新选择文件。',
+      'check.checking': '检查中…',
+      'check.ok': '✓ 找到文件夹',
+      'check.ok.realpath': '✓ {path}',
+      'check.missing': '目录不存在，请核对路径',
+      'check.not-absolute': '需要完整的绝对路径',
+      'check.not-directory': '这是一个文件，不是文件夹',
+      'check.fix-hint': '提示：可以直接粘贴资源管理器「复制文件地址」的结果，引号会自动去掉。',
+      'error.busy': '对方正在传输另一个同步，等它结束再试。',
+      'error.declined': '对方拒绝了这次同步。',
+      'error.expired': '对方长时间没有回应，请重试。',
+      'error.timeout': '对方长时间没有回应，请重试。',
+      'error.not-found': '对方已不记得这次请求（可能已重启），请重新发送。',
+      'error.network': '连不上对方设备：{message}',
+      'error.refused': '对方拒绝了请求：{message}',
+      'lastResult.title': '上一次结果（来自 {name}）',
     }
 
     /** English dictionary, key-identical to the Chinese source of truth. */
@@ -169,6 +184,21 @@ window.__ModuleLoader__.load({
       'error': 'Error: {message}',
       'error.generic': 'The operation failed',
       'expired': 'The preview expired; choose the file again.',
+      'check.checking': 'Checking…',
+      'check.ok': '✓ folder found',
+      'check.ok.realpath': '✓ {path}',
+      'check.missing': 'The folder does not exist; check the path',
+      'check.not-absolute': 'A full absolute path is required',
+      'check.not-directory': 'This is a file, not a folder',
+      'check.fix-hint': 'Tip: paste the path as copied by the file manager; surrounding quotes are removed automatically.',
+      'error.busy': 'The other device is transferring another sync; try again when it finishes.',
+      'error.declined': 'The other device declined this sync.',
+      'error.expired': 'The other device did not answer in time; try again.',
+      'error.timeout': 'The other device did not answer in time; try again.',
+      'error.not-found': 'The other device no longer knows this offer (it may have restarted); send again.',
+      'error.network': 'Cannot reach the other device: {message}',
+      'error.refused': 'The other device refused the request: {message}',
+      'lastResult.title': 'Last result (from {name})',
     }
 
     /**
@@ -214,8 +244,47 @@ window.__ModuleLoader__.load({
       } catch {
         throw new Error(`HTTP ${response.status} ${text.trim().slice(0, 120)}`)
       }
-      if (!response.ok || parsed.error) throw new Error(parsed.error ?? parsed.message ?? `HTTP ${response.status}`)
+      if (!response.ok || parsed.error) throw failure(parsed.error ?? parsed.message ?? `HTTP ${response.status}`, parsed.code)
       return parsed
+    }
+
+    /**
+     * An error with a stable code for {@link errorMessage}.
+     * @param message - Fallback text.
+     * @param code - Stable reason code, or undefined.
+     * @returns The error.
+     */
+    function failure(message, code) {
+      return Object.assign(new Error(message), { code })
+    }
+
+    /**
+     * Localize an error by its code when known.
+     * @param error - An Error, or `{ code, message }`.
+     * @param t - Bound translator.
+     * @returns The message to show.
+     */
+    function errorMessage(error, t) {
+      const message = String(error?.message ?? error ?? '')
+      const code = typeof error?.code === 'string' ? error.code : null
+      const key = code === null ? null : `error.${code}`
+      const known = key !== null && key in zh
+      if (code === 'network' || (code === null && /fetch|network|ECONN|ENOTFOUND|HTTP/i.test(message))) return fmt(t('error.network'), { message })
+      if (code === 'refused') return fmt(t('error.refused'), { message })
+      if (known) return fmt(t(key))
+      return message ? `${t('error.generic')}：${message}` : t('error.generic')
+    }
+
+    /**
+     * Clean a path the user typed or pasted, matching the Host's normalization.
+     * @param raw - The raw input.
+     * @returns The normalized path.
+     */
+    function normalizePath(raw) {
+      let target = String(raw ?? '').trim()
+      if (target.length >= 2 && ((target.startsWith('"') && target.endsWith('"')) || (target.startsWith("'") && target.endsWith("'")))) target = target.slice(1, -1).trim()
+      if (target.length > 3 && /[\\/]$/.test(target) && !/^[A-Za-z]:[\\/]$/.test(target)) target = target.replace(/[\\/]+$/, '')
+      return target
     }
 
     /**
@@ -527,7 +596,7 @@ window.__ModuleLoader__.load({
           waiting: t('status.waiting'),
           uploading: t('status.uploading'),
           done: t('status.done'),
-          failed: t('status.failed', { message: sendStatus.error ?? '' }),
+          failed: t('status.failed', { message: errorMessage({ code: sendStatus.code, message: sendStatus.error ?? '' }, t) }),
         }[sendStatus.status] ?? sendStatus.status
         const report = sendStatus.report ?? state?.lastReport?.report ?? null
 
@@ -668,18 +737,25 @@ window.__ModuleLoader__.load({
         }[pending?.status ?? 'pending'] ?? null
         const live = pending !== null && ['pending', 'accepted', 'importing'].includes(pending.status)
         const local = s.localOffer
+        /** Whether every non-skipped row of the visible form points at an existing folder. */
+        const [ready, setReady] = useState(false)
+        const last = state?.lastResult ?? null
+        const lastFresh = last !== null && (last.finishedAt ?? 0) > Date.now() - 15 * 60 * 1000
 
         return h('div', { style: { display: 'grid', gap: 12 } },
           pending !== null && live ? h('section', { style: panelStyle },
             h(OfferForm, {
               title: t('offer.from', { name: pending.from }), offer: pending, rows: s.mappings[pending.offerId] ?? {},
-              setMapping: (dirKey, patch) => setMapping(pending.offerId, dirKey, patch), t,
+              setMapping: (dirKey, patch) => setMapping(pending.offerId, dirKey, patch), onReady: setReady, t,
             }),
             progressText === null ? null : h('div', { style: { ...muted, fontSize: 12, marginTop: 8 } }, progressText),
             pending.status === 'pending' ? h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
-              h('button', { type: 'button', style: primaryStyle, disabled: s.busy, onClick: accept }, t('accept')),
+              h('button', { type: 'button', style: primaryStyle, disabled: s.busy || !ready, onClick: accept }, t('accept')),
               h('button', { type: 'button', style: buttonStyle, disabled: s.busy, onClick: decline }, t('decline'))) : null) : null,
           pending !== null && !live ? h(ReportView, { report: pending.report, error: pending.error, t }) : null,
+          pending === null && local === null && lastFresh ? h('section', { style: panelStyle },
+            h('div', { style: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)', marginBottom: 6 } }, t('lastResult.title', { name: last.from })),
+            h(ReportView, { report: last.report, error: last.error, t })) : null,
           pending === null && local === null ? h('section', { style: panelStyle },
             h('div', { style: { ...muted, fontSize: 12 } }, t('receive.none')),
             h('div', { style: { ...muted, fontSize: 12, marginTop: 6 } }, t('receive.import-hint')),
@@ -689,34 +765,73 @@ window.__ModuleLoader__.load({
           local !== null ? h('section', { style: panelStyle },
             h(OfferForm, {
               title: t('offer.title', { name: local.manifest.source?.hostname ?? '' }), offer: local, rows: s.mappings[local.offerId] ?? {},
-              setMapping: (dirKey, patch) => setMapping(local.offerId, dirKey, patch), t,
+              setMapping: (dirKey, patch) => setMapping(local.offerId, dirKey, patch), onReady: setReady, t,
             }),
             h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
-              h('button', { type: 'button', style: primaryStyle, disabled: s.busy, onClick: applyImport }, t('apply')),
+              h('button', { type: 'button', style: primaryStyle, disabled: s.busy || !ready, onClick: applyImport }, t('apply')),
               h('button', { type: 'button', style: buttonStyle, disabled: s.busy, onClick: () => publish({ localOffer: null }) }, t('cancel')))) : null,
           report !== null ? h(ReportView, { report, t }) : null,
-          localError === null ? null : h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, t('error', { message: localError })))
+          localError === null ? null : h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, errorMessage(localError, t)))
       }
 
       /**
-       * Offer summary and one path row per workspace.
-       * @param props - `{ title, offer, rows, setMapping, t }`.
+       * Live check of one path against the Host's filesystem.
+       * @param props - `{ path, skip, onStatus, t }`; `onStatus(ok)` reports the result.
        */
-      function OfferForm({ title, offer, rows, setMapping, t }) {
+      function PathCheck({ path, skip, onStatus, t }) {
+        const [check, setCheck] = useState(null)
+        const normalized = normalizePath(path)
+        useEffect(() => {
+          if (skip) { setCheck(null); onStatus(true); return undefined }
+          if (normalized === '') { setCheck(null); onStatus(false); return undefined }
+          let cancelled = false
+          setCheck({ status: 'checking' })
+          const timer = setTimeout(async () => {
+            try {
+              const result = await api('check-path', { path: normalized })
+              if (!cancelled) { setCheck(result); onStatus(result.ok === true) }
+            } catch (error) {
+              if (!cancelled) { setCheck({ ok: false, reason: 'missing', error: String(error?.message ?? error) }); onStatus(false) }
+            }
+          }, 300)
+          return () => { cancelled = true; clearTimeout(timer) }
+        }, [normalized, skip])
+        if (skip || normalized === '') return null
+        const color = check === null || check.status === 'checking' ? 'var(--dsw-alias-label-secondary)'
+          : check.ok ? 'var(--dsw-alias-state-success-primary, #2e9e5b)' : 'var(--dsw-alias-state-error-primary)'
+        const text = check === null ? t('check.checking')
+          : check.status === 'checking' ? t('check.checking')
+            : check.ok ? fmt(t('check.ok.realpath'), { path: check.realpath && check.realpath !== normalized ? check.realpath : normalized })
+              : fmt(t(`check.${check.reason ?? 'missing'}`))
+        return h('div', { style: { fontSize: 11, marginTop: 3, color, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: text }, text)
+      }
+
+      /**
+       * Offer summary and one path row per workspace; reports whether the form
+       * is ready to submit.
+       * @param props - `{ title, offer, rows, setMapping, onReady, t }`.
+       */
+      function OfferForm({ title, offer, rows, setMapping, onReady, t }) {
         const manifest = offer.manifest
         const workspaces = offer.workspaces ?? []
         const total = workspaces.reduce((n, ws) => n + (ws.bytes ?? 0), 0)
+        const [statuses, setStatuses] = useState({})
+        const active = workspaces.filter((ws) => !(rows[ws.dirKey] ?? { skip: false }).skip)
+        const ready = active.length > 0 && active.every((ws) => statuses[ws.dirKey] === true)
+        useEffect(() => { onReady(ready) }, [ready])
         const summary = [
           t('offer.workspaces', { n: workspaces.length }),
           manifest.skills ? t('offer.skills', { n: manifest.skills }) : null,
           manifest.attachments ? t('offer.attachments', { n: manifest.attachments }) : null,
           total ? t('offer.bytes', { bytes: bytes(total) }) : null,
         ].filter(Boolean).join(' · ')
+        const anyInvalid = Object.values(statuses).some((v) => v === false)
         return h('div', null,
           h('div', { style: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, title),
           h('div', { style: { ...muted, fontSize: 12, marginTop: 2 } }, summary),
           h('div', { style: { marginTop: 10, fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('mapping.title')),
           h('div', { style: { ...muted, fontSize: 11, marginTop: 2, lineHeight: '16px' } }, t('mapping.hint')),
+          anyInvalid ? h('div', { style: { ...muted, fontSize: 11, marginTop: 4, lineHeight: '16px' } }, t('check.fix-hint')) : null,
           h('div', { style: { ...scrollStyle, marginTop: 6 } },
             ...workspaces.map((ws) => {
               const row = rows[ws.dirKey] ?? { path: '', skip: false }
@@ -728,9 +843,11 @@ window.__ModuleLoader__.load({
                     h('input', { type: 'checkbox', checked: row.skip, onChange: (e) => setMapping(ws.dirKey, { skip: e.target.checked }) }), t('mapping.skip'))),
                 h('div', { style: { display: 'flex', gap: 6, marginTop: 4, alignItems: 'center' } },
                   h('input', {
-                    style: inputStyle, disabled: row.skip, value: row.path, placeholder: t('mapping.placeholder'),
+                    style: inputStyle, disabled: row.skip, value: row.path, placeholder: t('mapping.placeholder'), spellCheck: false,
                     onInput: (e) => setMapping(ws.dirKey, { path: e.target.value }),
+                    onBlur: (e) => { const fixed = normalizePath(e.target.value); if (fixed !== e.target.value) setMapping(ws.dirKey, { path: fixed }) },
                   })),
+                h(PathCheck, { key: `${ws.dirKey}:check`, path: row.path, skip: row.skip, onStatus: (ok) => setStatuses((prev) => (prev[ws.dirKey] === ok ? prev : { ...prev, [ws.dirKey]: ok })), t }),
                 h('div', { style: { ...muted, fontSize: 10, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('mapping.source', { path: ws.sourcePath ?? '?' })))
             })))
       }

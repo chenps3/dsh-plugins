@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
-import { buildPackage, importPackage, listWorkspaces, parsePackage, projectKey, readWorkspaceTable, rewriteHeader } from '../lib/core.js'
+import { buildPackage, describeTarget, importPackage, listWorkspaces, normalizeTarget, parsePackage, projectKey, readWorkspaceTable, rewriteHeader } from '../lib/core.js'
 import { crc32, readZip, writeZip } from '../lib/zip.js'
 
 const eq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`) }
@@ -20,6 +20,16 @@ eq(projectKey('C:\\Users\\me\\Desktop\\GitHub\\ChronoSub'), '--C-Users-me-Deskto
 eq(projectKey('/a//b'), '--a-b--', 'collapsed separators')
 eq(projectKey('C:/x'), '--C-x--', 'mixed separators')
 console.log('projectKey ok')
+
+// path normalization: quotes from "Copy as path", trailing separators, drive roots kept
+eq(normalizeTarget('  "/tmp/proj"  '), '/tmp/proj', 'quoted path')
+eq(normalizeTarget("'/tmp/proj/'"), '/tmp/proj', 'single quotes and trailing slash')
+eq(normalizeTarget('C:\\proj\\'), 'C:\\proj', 'windows trailing backslash')
+eq(normalizeTarget('C:\\'), 'C:\\', 'drive root keeps its separator')
+eq(describeTarget('"/tmp"').ok, true, 'quoted existing dir resolves')
+eq(describeTarget('/definitely/not/here').reason, 'missing', 'missing dir')
+eq(describeTarget('relative/x').reason, 'not-absolute', 'relative path')
+console.log('normalize ok')
 
 // zip round trip, stored and deflated (deflate via a hand-made entry is covered by readZip path 8 using zlib deflateRaw)
 const entries = [{ name: 'a/b.txt', data: Buffer.from('hello') }, { name: '中文.json', data: Buffer.from('{"x":1}') }]
