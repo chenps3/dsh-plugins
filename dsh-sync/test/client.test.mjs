@@ -101,7 +101,7 @@ const workspaces = [
   { id: 'w1', title: 'ChronoSub', path: '/Users/x/ChronoSub', dirKey: '--x--', sessionCount: 12, bytes: 3e6, hasSessions: true },
   { id: 'w2', title: 'empty', path: '/Users/x/empty', dirKey: '--y--', sessionCount: 0, bytes: 0, hasSessions: false },
 ]
-const report = { workspaces: [{ title: 'ChronoSub', sourcePath: '/a', target: 'C:\\a', localKey: '--a--', skipped: false, sessions: 3, existing: 1, registered: true }, { title: 'skipped', skipped: true, sessions: 0, existing: 0 }], skills: { added: 44, skipped: 1 }, attachments: { added: 18, skipped: 0 }, warnings: ['one note'] }
+const report = { workspaces: [{ title: 'ChronoSub', sourcePath: '/a', target: 'C:\\a', localKey: '--a--', skipped: false, sessions: 3, existing: 1, registered: true, attached: 4 }, { title: 'skipped', skipped: true, sessions: 0, existing: 0 }], skills: { added: 44, skipped: 1 }, attachments: { added: 18, skipped: 0 }, warnings: ['one note'] }
 const offerWs = [{ dirKey: '--x--', sourcePath: '/Users/x/ChronoSub', title: 'ChronoSub', sessionCount: 12, bytes: 3e6, suggested: 'C:\\Users\\me\\ChronoSub' }, { dirKey: '--z--', sourcePath: '/Users/x/other', title: 'other', sessionCount: 2, bytes: 1e6, suggested: null }]
 const manifest = { format: 'dsh-sync/1', source: { hostname: 'mac' }, workspaces: offerWs, skills: 162, attachments: 18 }
 const me = { name: 'mac', platform: 'macOS', port: 40001, listening: true }
@@ -230,7 +230,12 @@ for (const [status, expect] of [['accepted', 'status.accepted'], ['importing', '
 }
 mocks.nextState = stateOf({ pending: { offerId: 'o3', from: 'MacBook', status: 'done', manifest, workspaces: offerWs, report, error: null } })
 el = await render('offer done')
-if (!byText(el, 'report.title') || !byText(el, 'report.warnings') || !byText(el, 'report.restart')) throw new Error('report view missing')
+if (!byText(el, 'report.title') || !byText(el, 'report.warnings') || !el.some((e) => e.children.some((c) => typeof c === 'string' && c.includes('report.attached')))) throw new Error('report view missing')
+if (byText(el, 'report.restart')) throw new Error('restart note must not show when sessions were attached')
+// sessions stored but not attached (no workspace registry) still get the restart hint
+mocks.nextState = stateOf({ pending: { offerId: 'o4', from: 'MacBook', status: 'done', manifest, workspaces: offerWs, report: { ...report, workspaces: report.workspaces.map((w) => ({ ...w, attached: 0 })) }, error: null } })
+el = await render('offer done unattached')
+if (!byText(el, 'report.restart')) throw new Error('restart note must show when nothing was attached')
 
 // 7. the finished offer stays visible as the last result after its slot is released
 mocks.nextState = stateOf({ lastResult: { offerId: 'o3', from: 'MacBook', status: 'done', finishedAt: Date.now(), manifest, workspaces: offerWs, report, error: null } })

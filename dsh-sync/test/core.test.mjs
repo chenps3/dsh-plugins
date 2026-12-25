@@ -85,7 +85,15 @@ process.env.DSH_HOME = path.join(tmp, 'home')
 fs.mkdirSync(path.join(process.env.DSH_HOME, 'sessions'), { recursive: true })
 process.env.DSH_AGENTS_HOME = path.join(tmp, 'agents')
 let created = []
-const registry = { async create(p, t) { created.push([p, t]); return { path: p } } }
+const attached = []
+const archivedCalls = []
+const registry = { async create(p, t) { created.push([p, t]); return { path: p, async attachSession(id) { attached.push(id) }, async archiveSession(id) { archivedCalls.push(id) } } } }
+// a subagent session travels with the workspace but must not be attached; the root session is archived on the sender
+const ws0 = pkg.workspaces[0]
+const [rootId] = [...ws0.sessions.keys()]
+const subHeader = { type: 'session', version: 4, id: 'sub-1', createdAt: Date.now(), cwd: ws0.sourcePath, isSeeded: false, origin: 'subagent', parentSession: rootId }
+ws0.sessions.set('sub-1', [{ file: 'session.v4.jsonl.zstd', data: zlib.zstdCompressSync(Buffer.from(JSON.stringify(subHeader) + '\n{"type":"x"}\n')) }])
+ws0.record.archivedSessionIds = [rootId]
 const targets = {}
 targets[pkg.workspaces[0].dirKey] = path.join(tmp, 'win', 'proj-a')   // posix stand-in for a Windows dir
 targets[pkg.workspaces[1].dirKey] = null                                 // skipped
@@ -95,6 +103,9 @@ eq(report.workspaces.length, 2, 'report rows')
 eq(report.workspaces[0].sessions, pkg.workspaces[0].sessions.size, 'written sessions')
 eq(report.workspaces[1].skipped, true, 'second skipped')
 eq(created.length, 1, 'registry.create called once')
+eq(attached, [rootId], 'only the root session is attached, the subagent is not')
+eq(archivedCalls, [rootId], 'archived session restored as archived')
+eq(report.workspaces[0].attached, 1, 'attached count in report')
 eq(report.warnings.length, 0, 'no import warnings')
 ok(report.skills.added > 0, 'skills added: ' + report.skills.added)
 const key = projectKey(targets[pkg.workspaces[0].dirKey])
@@ -107,6 +118,8 @@ eq(writtenHeader.cwd, targets[pkg.workspaces[0].dirKey], 'imported header cwd')
 const again = await importPackage(pkg, { mappings: targets, registry })
 eq(again.workspaces[0].sessions, 0, 're-import writes nothing'); eq(again.workspaces[0].existing, pkg.workspaces[0].sessions.size, 're-import sees existing')
 eq(again.skills.added, 0, 'skills not overwritten')
+eq(attached.length, 2, 're-import re-attaches the on-disk root session and still skips the subagent')
+eq(again.warnings.length, 0, 'no warnings on re-import')
 console.log('import ok:', JSON.stringify({ written: report.workspaces[0].sessions, skillsAdded: report.skills.added, attachmentsAdded: report.attachments.added, warnings: report.warnings }))
 
 // restore and clean

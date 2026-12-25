@@ -90,6 +90,7 @@ window.__ModuleLoader__.load({
       'report.ws': '{title}：写入 {written} 个会话{existing}',
       'report.ws.skipped': '{title}：已跳过',
       'report.existing': '（{n} 个已存在，未覆盖）',
+      'report.attached': '，{n} 个已挂到工作区',
       'report.skills': 'Skill：新增 {added}，已存在 {skipped}',
       'report.attachments': '附件：新增 {added}，已存在 {skipped}',
       'report.restart': '新会话会在重启 DSH 后出现在对应工作区下。',
@@ -179,6 +180,7 @@ window.__ModuleLoader__.load({
       'report.ws': '{title}: {written} sessions written{existing}',
       'report.ws.skipped': '{title}: skipped',
       'report.existing': ' ({n} already existed, not overwritten)',
+      'report.attached': ', {n} attached to the workspace',
       'report.skills': 'Skills: {added} added, {skipped} already present',
       'report.attachments': 'Attachments: {added} added, {skipped} already present',
       'report.restart': 'New sessions appear under their workspaces after DSH restarts.',
@@ -890,16 +892,18 @@ window.__ModuleLoader__.load({
         if (error) return h('section', { style: panelStyle }, h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, t('status.failed', { message: error })))
         if (!report) return null
         const wroteSomething = report.workspaces.some((w) => !w.skipped && w.sessions > 0) || report.skills.added > 0 || report.attachments.added > 0
+        const unattached = report.workspaces.some((w) => !w.skipped && (w.sessions + w.existing) > 0 && w.attached === 0)
         return h('section', { style: panelStyle },
           h('div', { style: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)', marginBottom: 6 } }, t('report.title')),
           ...report.workspaces.map((w, i) => h('div', { key: i, style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', padding: '2px 0' } },
             w.skipped
               ? t('report.ws.skipped', { title: w.title })
-              : fmt(t('report.ws', { title: w.title, written: w.sessions, existing: '' }), {}) + (w.existing ? t('report.existing', { n: w.existing }) : ''))),
+              : fmt(t('report.ws', { title: w.title, written: w.sessions, existing: '' }), {}) + (w.existing ? t('report.existing', { n: w.existing }) : '')
+                + (w.attached > 0 ? t('report.attached', { n: w.attached }) : ''))),
           h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', padding: '2px 0' } }, t('report.skills', { added: report.skills.added, skipped: report.skills.skipped })),
           h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', padding: '2px 0' } }, t('report.attachments', { added: report.attachments.added, skipped: report.attachments.skipped })),
           !wroteSomething ? h('div', { style: { ...muted, fontSize: 12, padding: '4px 0' } }, t('report.empty')) : null,
-          wroteSomething ? h('div', { style: { ...muted, fontSize: 11, marginTop: 6 } }, t('report.restart')) : null,
+          unattached ? h('div', { style: { ...muted, fontSize: 11, marginTop: 6 } }, t('report.restart')) : null,
           report.warnings.length > 0 ? h('div', { style: { marginTop: 6 } },
             h('div', { style: { fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('report.warnings')),
             ...report.warnings.map((w, i) => h('div', { key: i, style: { ...muted, fontSize: 11, padding: '1px 0' } }, w))) : null)

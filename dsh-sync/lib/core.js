@@ -115,6 +115,21 @@ export function listSessionDirs(dirKey) {
 }
 
 /**
+ * Session ids the user archived, read from the global workspace state.
+ * @returns A set of session ids.
+ */
+export function readArchivedSessionIds() {
+  const file = path.join(dshHome(), 'storages', 'workspace.json')
+  if (!fs.existsSync(file)) return new Set()
+  try {
+    const archived = JSON.parse(fs.readFileSync(file, 'utf8'))?.global?.archivedSessionIds
+    return new Set(Array.isArray(archived) ? archived.filter((v) => typeof v === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+/**
  * Workspaces the sender can choose from, in sidebar order.
  * @returns `{ id, path, title, dirKey, sessionCount, bytes, hasSessions }[]`.
  */
@@ -229,6 +244,7 @@ export function buildPackage(selection) {
       }
     }
     const row = readWorkspaceTable().find((r) => r.id === ws.id)
+    const archived = readArchivedSessionIds()
     const record = {
       id: ws.id,
       path: ws.path,
@@ -236,7 +252,7 @@ export function buildPackage(selection) {
       createdAt: row?.createdAt ?? null,
       updatedAt: row?.updatedAt ?? null,
       sessionIds: sessions.map((s) => s.id),
-      archivedSessionIds: row?.archivedSessionIds ?? [],
+      archivedSessionIds: sessions.map((s) => s.id).filter((id) => archived.has(id)),
     }
     entries.push({ name: `workspaces/${ws.dirKey}/record.json`, data: Buffer.from(JSON.stringify(record)), mtime: now })
     workspaces.push({ dirKey: ws.dirKey, sourcePath: ws.path, title: ws.title, sessionCount: sessions.length, bytes })
@@ -327,7 +343,7 @@ export function rewriteHeader(data, file, cwd) {
   try {
     text = (zstd ? zlib.zstdDecompressSync(data) : data).toString('utf8')
   } catch {
-    return { file, data, warnings: [`${file}: not a readable session log; copied unchanged`] }
+    return { file, data, header: null, warnings: [`${file}: not a readable session log; copied unchanged`] }
   }
   const newline = text.indexOf('\n')
   const firstLine = newline < 0 ? text : text.slice(0, newline)
@@ -335,15 +351,15 @@ export function rewriteHeader(data, file, cwd) {
   try {
     header = JSON.parse(firstLine)
   } catch {
-    return { file, data, warnings: [`${file}: first line is not a session header; copied unchanged`] }
+    return { file, data, header: null, warnings: [`${file}: first line is not a session header; copied unchanged`] }
   }
-  if (header?.type !== 'session') return { file, data, warnings: [`${file}: unexpected header type; copied unchanged`] }
-  if (header.version !== HEADER_VERSION) return { file, data, warnings: [`${file}: header version ${header.version}; copied unchanged`] }
-  if (header.cwd === cwd) return { file, data, warnings: [] }
+  if (header?.type !== 'session') return { file, data, header: null, warnings: [`${file}: unexpected header type; copied unchanged`] }
+  if (header.version !== HEADER_VERSION) return { file, data, header, warnings: [`${file}: header version ${header.version}; copied unchanged`] }
+  if (header.cwd === cwd) return { file, data, header, warnings: [] }
   header.cwd = cwd
   const rest = newline < 0 ? '' : text.slice(newline)
   const out = Buffer.from(JSON.stringify(header) + rest)
-  return { file, data: zstd ? zlib.zstdCompressSync(out) : out, warnings: [] }
+  return { file, data: zstd ? zlib.zstdCompressSync(out) : out, header, warnings: [] }
 }
 
 /**
@@ -434,6 +450,7 @@ export function suggestLocalPath(sourcePath) {
  */
 export async function importPackage(pkg, options = {}) {
   const mappings = options.mappings ?? {}
+  const registry = options.registry ?? null
   const onProgress = options.onProgress ?? (() => {})
   const report = { workspaces: [], skills: { added: 0, skipped: 0 }, attachments: { added: 0, skipped: 0 }, warnings: [] }
   const sessionsRoot = path.join(dshHome(), 'sessions')
@@ -441,7 +458,7 @@ export async function importPackage(pkg, options = {}) {
     const rawTarget = mappings[ws.dirKey]
     const target = rawTarget === null || rawTarget === undefined ? null : normalizeTarget(rawTarget)
     if (target === null || target === '') {
-      report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target: null, skipped: true, sessions: 0, existing: 0 })
+      report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target: null, skipped: true, sessions: 0, existing: 0, registered: false, attached: 0 })
       continue
     }
     const checked = describeTarget(target)
@@ -455,33 +472,62 @@ export async function importPackage(pkg, options = {}) {
     fs.mkdirSync(projectDir, { recursive: true })
     let written = 0
     let existing = 0
+    /** `{ id, header }` for every session in the package, written or already present. */
+    const placed = []
+    const onDisk = new Set()
     onProgress(`${ws.title}: ${ws.sessions.size} sessions`)
     for (const [sessionId, files] of ws.sessions) {
       const sessionDir = path.join(projectDir, sessionId)
       if (isDir(sessionDir) && fs.readdirSync(sessionDir).some((f) => f.startsWith('session.v'))) {
         existing += 1
+        onDisk.add(sessionId)
         continue
       }
       fs.mkdirSync(sessionDir, { recursive: true })
+      let header = null
       for (const file of files) {
         if (file.file.includes('..') || path.isAbsolute(file.file)) throw new Error(`unsafe entry name: ${file.file}`)
         const result = rewriteHeader(file.data, file.file, target)
         report.warnings.push(...result.warnings)
+        if (result.header !== null) header = result.header
         fs.writeFileSync(path.join(sessionDir, result.file), result.data)
       }
       written += 1
+      placed.push({ id: sessionId, header })
     }
+    // Register the project and account every root session in it. The registry
+    // never groups stored sessions by itself after its first start, so an
+    // import that only wrote files would leave them ungrouped; subagent
+    // sessions stay unaccounted, reached through their parent as on the sender.
     let registered = false
-    const registry = options.registry
-    if (registry !== null && registry !== undefined && written > 0) {
+    let attached = 0
+    const archivedIds = new Set((ws.record?.archivedSessionIds ?? []).filter((v) => typeof v === 'string'))
+    if (registry !== null && registry !== undefined) {
       try {
-        await registry.create(target, ws.title)
+        const entity = await registry.create(target, ws.title)
         registered = true
+        const attachable = [...placed, ...[...onDisk].map((id) => ({ id, header: readStoredHeader(path.join(projectDir, id)) }))]
+          .filter(({ header }) => header === null || header.origin !== 'subagent')
+        for (const { id, header } of attachable) {
+          try {
+            await entity.attachSession(id)
+            attached += 1
+            if (header !== null && archivedIds.has(id)) {
+              try {
+                await entity.archiveSession(id)
+              } catch (error) {
+                report.warnings.push(`${ws.title}: session ${id} attached but not archived (${error?.message ?? String(error)})`)
+              }
+            }
+          } catch (error) {
+            report.warnings.push(`${ws.title}: session ${id} stored but not attached (${error?.message ?? String(error)})`)
+          }
+        }
       } catch (error) {
         report.warnings.push(`${ws.title}: workspace not registered (${error?.message ?? String(error)}); add the folder in the sidebar`)
       }
     }
-    report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target, localKey, skipped: false, sessions: written, existing, registered })
+    report.workspaces.push({ title: ws.title, sourcePath: ws.sourcePath, target, localKey, skipped: false, sessions: written, existing, registered, attached })
   }
   const skillTargets = { agents: path.join(agentsHome(), 'skills'), dsh: path.join(dshHome(), 'skills') }
   const bySkill = new Map()
@@ -531,6 +577,25 @@ export async function importPackage(pkg, options = {}) {
     report.attachments.added += 1
   }
   return report
+}
+
+/**
+ * Read a session header from a stored log, for classifying a session that was
+ * already on disk.
+ * @param sessionDir - The session's directory.
+ * @returns The header, or null when it cannot be read.
+ */
+function readStoredHeader(sessionDir) {
+  try {
+    const file = fs.readdirSync(sessionDir).find((f) => /^session\.v\d+\.jsonl(\.zstd)?$/.test(f))
+    if (file === undefined) return null
+    const data = fs.readFileSync(path.join(sessionDir, file))
+    const text = (file.endsWith('.zstd') ? zlib.zstdDecompressSync(data) : data).toString('utf8')
+    const header = JSON.parse(text.slice(0, text.indexOf('\n') < 0 ? undefined : text.indexOf('\n')))
+    return header?.type === 'session' ? header : null
+  } catch {
+    return null
+  }
 }
 
 /**

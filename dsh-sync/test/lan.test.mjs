@@ -24,7 +24,7 @@ const errors = []
 const B = startLan({ importPackage: async (body, mappings, onProgress) => {
   onProgress('importing')
   const { importPackage, parsePackage } = await import('../lib/core.js')
-  return importPackage(parsePackage(body), { mappings, registry: { create: async () => ({}) }, onProgress })
+  return importPackage(parsePackage(body), { mappings, registry: { create: async () => ({ attachSession: async () => {}, archiveSession: async () => {} }) }, onProgress })
 }, onOffer: (o) => offers.push(o), onError: (e) => errors.push(String(e)) })
 const offers2 = []
 const C = startLan({ importPackage: async () => { throw new Error('C must not import') }, onOffer: (o) => offers2.push(o), onError: (e) => errors.push(String(e)) })

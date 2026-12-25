@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知乎黑名单屏蔽增强
 // @namespace    zhihu-blocklist-enhanced
-// @version      1.0.0
+// @version      1.0.1
 // @description  同步知乎官方黑名单 + 本地自定义名单，命中黑名单的回答卡片显示为可展开的占位条；卡片上一键屏蔽（双写官方+本地）。
 // @author       chenps3
 // @match        https://www.zhihu.com/*
@@ -257,23 +257,33 @@
 
   // ---------------- 扫描 ----------------
   function scanCard(card) {
-    if (card.dataset.zbDone) return;
-    card.dataset.zbDone = '1'; // 先标记，防重复进入
-
     // 已被包在占位条里的卡片跳过
     if (card.parentElement && card.parentElement.closest('.zb-wrap')) return;
 
     const info = extractAuthor(card);
     if (!info) return;
 
-    // 给未屏蔽的卡片挂「屏蔽此人」按钮（需要定位上下文）
+    if (info.token && isBlocked(info.token)) {
+      // 已扫过但此前未屏蔽的卡片（如刚点了屏蔽/同步），就地包占位条
+      if (card.dataset.zbDone) {
+        const btn = card.querySelector(':scope > .zb-btn');
+        if (btn) btn.remove();
+        wrapBlocked(card, info.token, info.name);
+      } else {
+        card.dataset.zbDone = '1'; // 先标记，防重复进入
+        const positioned = getComputedStyle(card).position === 'static';
+        if (positioned) card.style.position = 'relative';
+        card.appendChild(makeBlockButton(card));
+        wrapBlocked(card, info.token, info.name);
+      }
+      return;
+    }
+
+    if (card.dataset.zbDone) return; // 已处理且未命中名单，无需重复
+    card.dataset.zbDone = '1';
     const positioned = getComputedStyle(card).position === 'static';
     if (positioned) card.style.position = 'relative';
     card.appendChild(makeBlockButton(card));
-
-    if (info.token && isBlocked(info.token)) {
-      wrapBlocked(card, info.token, info.name);
-    }
   }
 
   function scanAll() {
