@@ -70,6 +70,23 @@ export function projectKey(cwd) {
 }
 
 /**
+ * The main directory of a workspace record. Domain version 2 names it in
+ * `path`; version 3 (DSH 0.4.0) moves it into the `environments` table the
+ * record's `defaultEnvironmentId` points at, as the first `dir` resource.
+ * @param row - A `tables.workspaces` record.
+ * @param environments - The `tables.environments` table, when present.
+ * @returns The directory, or an empty string.
+ */
+export function mainDirectoryOf(row, environments) {
+  if (typeof row?.path === 'string') return row.path
+  const environment = environments === null || environments === undefined ? undefined : environments[row?.defaultEnvironmentId]
+  const resources = Array.isArray(environment?.resources) ? environment.resources : []
+  const directory = resources.find((r) => r?.kind === 'dir' && typeof r.path === 'string')
+    ?? resources.find((r) => typeof r?.path === 'string')
+  return directory ? directory.path : ''
+}
+
+/**
  * Read the persisted workspace table without going through a writer.
  * @returns `{ id, path, title, sessionIds, archivedSessionIds }[]`.
  */
@@ -79,11 +96,12 @@ export function readWorkspaceTable() {
   const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
   const table = parsed?.tables?.workspaces
   if (table === null || typeof table !== 'object') return []
+  const environments = parsed?.tables?.environments
   const order = Array.isArray(parsed?.global?.workspaceIds) ? parsed.global.workspaceIds : []
   const rows = Object.entries(table).map(([id, row]) => ({
     id,
-    path: typeof row?.path === 'string' ? row.path : '',
-    title: typeof row?.title === 'string' && row.title ? row.title : path.basename(row?.path ?? ''),
+    path: mainDirectoryOf(row, environments),
+    title: typeof row?.title === 'string' && row.title ? row.title : path.basename(mainDirectoryOf(row, environments)),
     sessionIds: Array.isArray(row?.sessionIds) ? row.sessionIds.filter((v) => typeof v === 'string') : [],
     archivedSessionIds: Array.isArray(row?.archivedSessionIds) ? row.archivedSessionIds.filter((v) => typeof v === 'string') : [],
     createdAt: row?.createdAt,

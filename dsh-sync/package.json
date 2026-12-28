@@ -4,6 +4,9 @@
   "private": true,
   "description": "Local-network sync between DeepSeek Harness devices: send workspace sessions, global skills and attachments to another device like LocalSend, or export and import them as a ZIP.",
   "type": "module",
+  "engines": {
+    "dsh": ">=0.3.0-rc.4 <0.5.0-0"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

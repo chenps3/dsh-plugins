@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
-import { buildPackage, describeTarget, ensureTarget, importPackage, listWorkspaces, normalizeTarget, parsePackage, projectKey, readWorkspaceTable, rewriteHeader } from '../lib/core.js'
+import { buildPackage, describeTarget, ensureTarget, importPackage, listWorkspaces, mainDirectoryOf, normalizeTarget, parsePackage, projectKey, readWorkspaceTable, rewriteHeader } from '../lib/core.js'
 import { crc32, readZip, writeZip } from '../lib/zip.js'
 
 const eq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`) }
@@ -20,6 +20,14 @@ eq(projectKey('C:\\Users\\me\\Desktop\\GitHub\\ChronoSub'), '--C-Users-me-Deskto
 eq(projectKey('/a//b'), '--a-b--', 'collapsed separators')
 eq(projectKey('C:/x'), '--C-x--', 'mixed separators')
 console.log('projectKey ok')
+
+// workspace table shapes: domain version 2 names the path, version 3 (DSH 0.4.0) moves it into environments
+eq(mainDirectoryOf({ path: '/a/b' }, undefined), '/a/b', 'v2 path')
+eq(mainDirectoryOf({ defaultEnvironmentId: 'e' }, { e: { resources: [{ kind: 'dir', path: '/a/b' }] } }), '/a/b', 'v3 environment dir')
+eq(mainDirectoryOf({ defaultEnvironmentId: 'e' }, { e: { resources: [{ kind: 'other', path: '/x' }, { kind: 'dir', path: '/a/b' }] } }), '/a/b', 'v3 prefers the dir resource')
+eq(mainDirectoryOf({ defaultEnvironmentId: 'gone' }, {}), '', 'v3 missing environment')
+ok(readWorkspaceTable().every((row) => row.path !== ''), 'every live workspace resolves a directory')
+console.log('workspace table ok')
 
 // path normalization: quotes from "Copy as path", trailing separators, drive roots kept
 eq(normalizeTarget('  "/tmp/proj"  '), '/tmp/proj', 'quoted path')

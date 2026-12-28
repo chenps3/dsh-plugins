@@ -46,6 +46,13 @@ Windows 首次运行时，系统防火墙会询问是否允许 DSH 访问网络�
     deviceName: ''        # 对方看到的设备名；留空用主机名
 ```
 
+## 版本兼容
+
+`engines.dsh` 声明为 `>=0.3.0-rc.4 <0.5.0-0`，在 0.3.0-rc.4 和 0.4.0-rc.1 上验证过。两处随 DSH 版本变化的内部接口都做了兼容：
+
+- 工作区存储域：版本 2（DSH ≤ 0.3，记录里直接有 `path`）和版本 3（DSH 0.4 起，路径在 `environments` 表里，由 `defaultEnvironmentId` 指向）都能读取；接收端按本机的表结构解析，所以两端 DSH 版本可以不同。
+- 会话目录名编码 `projectKey` 与会话文件 `session.v4.jsonl(.zstd)`：0.3 和 0.4 一致；若未来版本改动，导入的会话会被原样复制并在结果里提示。
+
 ## 已知限制
 
 - 工作区登记通过 `workspaceRegistry.create` + `attachSession` 完成（DSH 只在第一次启动时自动按目录归组历史会话，之后不会，所以必须显式挂载）；没有 `workspaceRegistry` 的部署里会话只会写到磁盘，结果里会提示重启。
