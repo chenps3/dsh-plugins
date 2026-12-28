@@ -64,14 +64,15 @@ ok(early.status === 409, 'unaccepted upload refused (' + early.status + ')')
 const target = path.join(tmp, 'proj'); fs.mkdirSync(target)
 B.accept(offer.offerId, { [offer.manifest.workspaces[0].dirKey]: target })
 const report = await sendPromise
-ok(report.workspaces[0].sessions === 1, 'report says one session written')
+const expectedSessions = built.manifest.workspaces[0].sessionCount
+ok(report.workspaces[0].sessions === expectedSessions, 'report says one session written')
 ok(fs.existsSync(path.join(process.env.DSH_HOME, 'sessions', report.workspaces[0].localKey)), 'files landed under receiver home')
 ok(statuses[0] === 'offering' && statuses[statuses.length - 1] === 'done' && statuses.includes('uploading'), 'status sequence: ' + statuses.join(','))
 console.log('send/accept/upload ok:', JSON.stringify(report.workspaces[0]))
 
 // decline path
 ok(B.pending() === null, 'finished offer released its slot at once')
-ok(B.lastResult()?.status === 'done' && B.lastResult()?.report?.workspaces?.[0]?.sessions === 1, 'finished offer kept as lastResult with the report')
+ok(B.lastResult()?.status === 'done' && B.lastResult()?.report?.workspaces?.[0]?.sessions === expectedSessions, 'finished offer kept as lastResult with the report')
 // the released receiver accepts a new offer right away (the reported "another offer is waiting" bug)
 const again = await fetch(`http://127.0.0.1:${B.port}/offer`, { method: 'POST', headers: { 'x-dsh-sync-name': 'again' }, body: JSON.stringify(built.manifest) })
 ok(again.status === 200, 'released receiver accepts a new offer (' + again.status + ')')

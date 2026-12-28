@@ -123,7 +123,7 @@ export function listSessionDirs(dirKey) {
   for (const id of fs.readdirSync(root)) {
     const dir = path.join(root, id)
     if (!isDir(dir)) continue
-    const files = fs.readdirSync(dir).filter((f) => !f.endsWith('.lock') && !f.startsWith('.'))
+    const files = fs.readdirSync(dir).filter((f) => !f.endsWith('.lock') && !f.startsWith('.') && !f.endsWith('.bak'))
     if (files.length === 0) continue
     let bytes = 0
     for (const f of files) bytes += fs.statSync(path.join(dir, f)).size
@@ -349,10 +349,18 @@ export function parsePackage(buffer) {
 
 /**
  * Rewrite a session header's `cwd` to a new project path.
+ *
+ * Rewritten sessions are stored as plain, uncompressed JSONL
+ * (`session.v4.jsonl`). The persistence layer treats that name and
+ * `session.v4.jsonl.zstd` identically, while our recompressed frames are not
+ * byte-compatible with the harness's own writer: its scanner may reject or
+ * "repair" them on first sight, which once left imported sessions invisible
+ * until a later restart. Sessions whose `cwd` already matches keep their
+ * original bytes untouched.
  * @param data - Session log bytes: a Zstandard frame or plain JSONL.
  * @param file - File name, used for the output name and diagnostics.
  * @param cwd - The new project directory.
- * @returns `{ file, data, warnings }`.
+ * @returns `{ file, data, header, warnings }`.
  */
 export function rewriteHeader(data, file, cwd) {
   const warnings = []
@@ -377,7 +385,7 @@ export function rewriteHeader(data, file, cwd) {
   header.cwd = cwd
   const rest = newline < 0 ? '' : text.slice(newline)
   const out = Buffer.from(JSON.stringify(header) + rest)
-  return { file, data: zstd ? zlib.zstdCompressSync(out) : out, header, warnings: [] }
+  return { file: zstd ? file.slice(0, -'.zstd'.length) : file, data: out, header, warnings: [] }
 }
 
 /**
