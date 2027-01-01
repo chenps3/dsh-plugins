@@ -6,7 +6,7 @@
 
 | 内容 | 是否同步 | 说明 |
 |---|---|---|
-| 会话记录（按工作区） | ✅ | 每个工作区的全部会话，含子代理会话；导入时重写会话头部的 `cwd` 并按本机路径重新编码目录名，所以会话会挂到本机对应的工作区下 |
+| 会话记录（按工作区） | ✅ | 每个工作区的全部会话，含子代理会话；导入时重写会话头部的 `cwd`，并按本机会话根的物理编码重编码日志文件，所以会话会挂到本机对应的工作区下 |
 | 全局 skill | ✅ | `~/.agents/skills` 和 `~/.dsh/skills` 下的所有 skill；已存在的同名 skill 不覆盖 |
 | 附件 | ✅ | `~/.dsh/attachments`（内容寻址，幂等合并） |
 | 工作区文件 | ❌ | 请用 git 同步；在目标设备上先克隆好，再导入会话 |
@@ -57,7 +57,7 @@ Windows 首次运行时，系统防火墙会询问是否允许 DSH 访问网络�
 
 - 工作区登记通过 `workspaceRegistry.create` + `attachSession` 完成（DSH 只在第一次启动时自动按目录归组历史会话，之后不会，所以必须显式挂载）；没有 `workspaceRegistry` 的部署里会话只会写到磁盘，结果里会提示重启。
 - 会话正文里工具调用记录的旧路径（如 `/Users/me/...`）是聊天内容，不改写；只有会话头部的 `cwd` 会重写。
-- 只处理 `session.v4.jsonl(.zstd)` 格式、头部 `version: 4` 的会话；其他版本原样复制并在结果里提示。需要改写 `cwd` 的会话一律写成**未压缩的 `session.v4.jsonl`**：DSH 对两种命名同等对待，而我们自己重压缩的 zstd 帧与 DSH 原生格式不字节兼容，曾经导致导入的会话在首次扫描时被"修复"甚至不可见；`cwd` 无需改动的会话保持原字节不动。
+- 只处理 `session.v4.jsonl(.zstd)` 格式、头部 `version: 4` 的会话；其他版本原样复制（或仅做物理重编码）并在结果里提示，头部不会被手工修改。导入的每个日志都按**本机会话根的物理编码**重编码（`detectRootEncoding`）：DSH 的一个会话根只认一种编码——zstd 多帧容器（默认；第一帧恰好一行头部，其后是事件帧，帧带校验和）或未压缩 JSONL——混入另一种后缀会让它启动扫描直接报错，workspace 注册表随之崩溃，侧栏所有会话"消失"。`cwd` 与编码都不需要改动的会话保持原字节不动；检测到根目录两种编码并存时，导入会直接拒绝并提示恢复办法。
 - 会话的「归档」状态随包迁移；「置顶」不同步。
 - 包上限 4 GiB（不用 ZIP64）；非 ZIP64 的 ZIP 都能导入（含 deflate）。
 - 局域网发现用 UDP 广播（端口 53318）。同一条广播不通时，对方会通过单播应答补齐；两者都不通就只能手动添加或用 ZIP。
@@ -65,8 +65,19 @@ Windows 首次运行时，系统防火墙会询问是否允许 DSH 访问网络�
 
 ## 实现
 
-- `lib/core.js`：与 DSH 持久化层一致的 `projectKey(cwd)`、工作区表读取、打包 / 解包、会话头部 `cwd` 重写、合并导入。
+- `lib/core.js`：与 DSH 持久化层一致的 `projectKey(cwd)`、`encodeSegment(id)`、工作区表读取、打包 / 解包、会话头部 `cwd` 重写与物理编码归一（zstd 逐帧解码、双帧容器编码、根编码检测）、合并导入。
 - `lib/zip.js`：零依赖 ZIP 读写（写入 stored/deflate，读取 stored/deflate，CRC32 校验）。
 - `lib/lan.js`：UDP 发现、接收端 HTTP（`/info`、`/offer`、`/offer-status`、`/upload`）、发送端握手。
 - `index.js`：`/api/dsh-sync/*` Fetch 路由（state / send / accept / decline / add-device / check-path / export / import / import-apply）；`accept` 在接收端先校验每个路径，路径不对就不会进入传输。
 - `client.js`：侧栏底栏「同步」入口 + `shell.overlay` 对话框。
+
+## 故障恢复：侧栏会话全部消失 / 新建工作区报 "workspace controller is unavailable"
+
+这是旧版本插件把改写后的会话写成未压缩 `session.v4.jsonl` 造成的：DSH 启动扫描发现 zstd 根里混入了另一种编码，整个根目录拒绝列举，依赖它的 workspace 注册表起不来。**会话文件并没有被删**，都还在磁盘上。恢复（Windows PowerShell）：
+
+```powershell
+Get-ChildItem "$env:USERPROFILE\.dsh\sessions" -Recurse -Filter "session.v4.jsonl" |
+  Rename-Item -NewName { "$($_.Name).bak" }
+```
+
+重启 DSH，所有工作区和会话恢复；`DSH_HOME` 环境变量被设置时，把路径换成它的值。之后升级本插件到当前版本重新同步即可。

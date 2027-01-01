@@ -5,7 +5,8 @@
  *
  *   manifest.json                             source device and item counts
  *   workspaces/<dirKey>/record.json           the sender's workspace record
- *   workspaces/<dirKey>/sessions/<id>/<file>  session logs, copied verbatim
+ *   workspaces/<dirKey>/sessions/<id>/<file>  session logs, re-encoded for the
+ *                                             receiving device's storage
  *   skills/<root>/<name>/...                  global skill bundles
  *   attachments/<rel>                         content-addressed attachments
  *
@@ -69,6 +70,27 @@ export function projectKey(cwd) {
   return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
 }
 
+/**
+ * Encode a session id as a single safe path segment, byte-identical to the
+ * persistence backend's `encodeSegment`. A raw session id must never reach
+ * the filesystem: the backend rejects a stored log whose directory does not
+ * match the encoded header id.
+ * @param id - Raw session id.
+ * @returns A single filesystem-safe segment.
+ */
+export function encodeSegment(id) {
+  if (typeof id !== 'string' || id.length === 0) throw new Error('cannot encode an empty session id')
+  if (id === '.') return '~002E'
+  if (id === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch
+    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+  }
+  return out
+}
 /**
  * The main directory of a workspace record. Domain version 2 names it in
  * `path`; version 3 (DSH 0.4.0) moves it into the `environments` table the
@@ -145,6 +167,46 @@ export function readArchivedSessionIds() {
   } catch {
     return new Set()
   }
+}
+
+/**
+ * The physical session encoding this device's session root is committed to.
+ * DSH configures a session root for exactly one encoding — `zstd` (its
+ * default) or plain JSONL (`none`) — and treats an artifact with the other
+ * suffix anywhere in the root as a hard listing error, which at its next
+ * start takes the workspace registry (and the whole sidebar) down with it.
+ * The encoding is detected from stored artifacts so an import lands in the
+ * format the device actually reads; a root holding both encodings is already
+ * unlistable, so importing into it is refused outright.
+ * @param root - The sessions root directory.
+ * @returns `'zstd'` or `'none'`.
+ */
+export function detectRootEncoding(root) {
+  let zstd = 0
+  let plain = 0
+  const visit = (current, depth) => {
+    if (depth > 5) return
+    let entries
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.') || entry.name.includes('~deleting-')) continue
+        visit(path.join(current, entry.name), depth + 1)
+      } else if (/^session\.v\d+\.jsonl\.zstd$/.test(entry.name)) zstd += 1
+      else if (/^session\.v\d+\.jsonl$/.test(entry.name)) plain += 1
+    }
+  }
+  visit(root, 0)
+  if (zstd > 0 && plain > 0) {
+    throw new Error(`session root holds both physical encodings (${zstd} zstd, ${plain} plain artifacts); `
+      + 'DSH cannot list such a root and an import would make it worse. '
+      + 'Rename the plain session.vN.jsonl files to end in .bak, restart DSH, then sync again')
+  }
+  return plain > 0 ? 'none' : 'zstd'
 }
 
 /**
@@ -347,29 +409,120 @@ export function parsePackage(buffer) {
   return { manifest, workspaces: [...workspaces.values()], skills, attachments }
 }
 
+/** The 32-bit little-endian magic every Zstandard session frame starts with. */
+const ZSTD_FRAME_MAGIC = 0xfd2fb528
+
 /**
- * Rewrite a session header's `cwd` to a new project path.
+ * Locate complete Zstandard frames without decompressing them, mirroring the
+ * persistence backend's structural scan: frame magic, header descriptor
+ * (reserved bits refuse), window/dictionary/content-size fields, a block walk
+ * to the last block for frames without a stored content size, and the
+ * optional trailing checksum. An EOF inside a frame is reported as
+ * `tornStart` instead of throwing, matching the backend's torn-tail reading.
+ * @param buffer - Raw artifact bytes.
+ * @returns `{ frames: { start, end }[], tornStart? }`.
+ */
+export function scanZstdFrames(buffer) {
+  const frames = []
+  let offset = 0
+  while (offset < buffer.length) {
+    const start = offset
+    if (buffer.length - offset < 4) return { frames, tornStart: start }
+    if (buffer.readUInt32LE(offset) !== ZSTD_FRAME_MAGIC) throw new Error(`zstd scan: invalid frame magic at byte ${start}`)
+    offset += 4
+    if (offset === buffer.length) return { frames, tornStart: start }
+    const descriptor = buffer[offset++]
+    if ((descriptor & 0x18) !== 0) throw new Error(`zstd scan: reserved frame-header bit at byte ${offset - 1}`)
+    const sizeCode = (descriptor >> 6) & 0x3
+    const singleSegment = (descriptor & 0x20) !== 0
+    const checksum = (descriptor & 0x04) !== 0
+    const dictCode = descriptor & 0x3
+    const dictBytes = dictCode === 3 ? 4 : dictCode
+    const sizeBytes = sizeCode === 0 ? (singleSegment ? 1 : 0) : 1 << sizeCode
+    const headerBytes = (singleSegment ? 0 : 1) + dictBytes + sizeBytes
+    if (buffer.length - offset < headerBytes) return { frames, tornStart: start }
+    offset += headerBytes
+    for (;;) {
+      if (buffer.length - offset < 3) return { frames, tornStart: start }
+      const blockHeader = buffer.readUIntLE(offset, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 0x03
+      const blockSize = blockHeader >>> 3
+      if (blockType === 0x03) throw new Error(`zstd scan: reserved block type at byte ${offset - 3}`)
+      const payloadBytes = blockType === 0x01 ? 1 : blockSize
+      if (buffer.length - offset < payloadBytes) return { frames, tornStart: start }
+      offset += payloadBytes
+      if (lastBlock) break
+    }
+    if (checksum) {
+      if (buffer.length - offset < 4) return { frames, tornStart: start }
+      offset += 4
+    }
+    frames.push({ start, end: offset })
+  }
+  return { frames }
+}
+
+/**
+ * Decode a Zstandard artifact by decompressing each frame separately and
+ * joining the plaintexts. Node's one-shot decompressor silently returns only
+ * the first frame's content for multi-frame input — the exact defect that
+ * once dropped every event line from rewritten sessions — so frames are
+ * never decoded with a single call. A torn final frame contributes nothing,
+ * matching the backend's committed-prefix repair.
+ * @param buffer - Raw artifact bytes.
+ * @returns The concatenated frame plaintexts.
+ */
+export function zstdDecodeAll(buffer) {
+  const { frames } = scanZstdFrames(buffer)
+  if (frames.length === 0) throw new Error('zstd decode: no frames')
+  return Buffer.concat(frames.map(({ start, end }) => zlib.zstdDecompressSync(buffer.subarray(start, end))))
+}
+
+/**
+ * One Zstandard frame exactly as the persistence writer produces it: the
+ * content checksum enabled, so the frame passes the backend's decoder.
+ * @param text - Frame plaintext.
+ * @returns The compressed frame.
+ */
+export function zstdFrame(text) {
+  return zlib.zstdCompressSync(Buffer.from(text, 'utf8'), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } })
+}
+
+/**
+ * Rewrite a session log for this device: the header's `cwd` becomes the local
+ * project path and the physical encoding becomes the local root's encoding.
  *
- * Rewritten sessions are stored as plain, uncompressed JSONL
- * (`session.v4.jsonl`). The persistence layer treats that name and
- * `session.v4.jsonl.zstd` identically, while our recompressed frames are not
- * byte-compatible with the harness's own writer: its scanner may reject or
- * "repair" them on first sight, which once left imported sessions invisible
- * until a later restart. Sessions whose `cwd` already matches keep their
- * original bytes untouched.
- * @param data - Session log bytes: a Zstandard frame or plain JSONL.
+ * DSH stores sessions either as plain JSONL (`session.vN.jsonl`) or as a
+ * multi-frame Zstandard container (`session.vN.jsonl.zstd`), and a session
+ * root is configured for exactly one encoding — an artifact in the other one
+ * anywhere under the root makes the scanner throw on startup, which once took
+ * every workspace and session off the receiving device's sidebar. Rewritten
+ * logs therefore always carry the target encoding, laid out like the
+ * harness's own writer: a first frame holding exactly the header line, then
+ * one frame of event lines, each frame checksummed. Logs whose `cwd` already
+ * matches and whose encoding already matches keep their original bytes.
+ * @param data - Session log bytes: a Zstandard container or plain JSONL.
  * @param file - File name, used for the output name and diagnostics.
  * @param cwd - The new project directory.
- * @returns `{ file, data, header, warnings }`.
+ * @param targetEncoding - The local root's encoding, from
+ *   {@link detectRootEncoding}; defaults to DSH's own default, `'zstd'`.
+ * @returns `{ file, data, header, warnings }`; `file` is `null` when a
+ *   foreign-encoding log could not be read and must not be copied.
  */
-export function rewriteHeader(data, file, cwd) {
+export function rewriteHeader(data, file, cwd, targetEncoding = 'zstd') {
   const warnings = []
-  const zstd = file.endsWith('.zstd')
+  const sourceZstd = file.endsWith('.zstd')
+  const encodingMatches = (sourceZstd ? 'zstd' : 'none') === targetEncoding
   let text
   try {
-    text = (zstd ? zlib.zstdDecompressSync(data) : data).toString('utf8')
+    text = (sourceZstd ? zstdDecodeAll(data) : data).toString('utf8')
   } catch {
-    return { file, data, header: null, warnings: [`${file}: not a readable session log; copied unchanged`] }
+    if (encodingMatches) {
+      return { file, data, header: null, warnings: [`${file}: not a readable session log; copied unchanged`] }
+    }
+    return { file: null, data: null, header: null, warnings: [`${file}: unreadable log in a foreign physical encoding; skipped to protect this device's session storage`] }
   }
   const newline = text.indexOf('\n')
   const firstLine = newline < 0 ? text : text.slice(0, newline)
@@ -377,15 +530,38 @@ export function rewriteHeader(data, file, cwd) {
   try {
     header = JSON.parse(firstLine)
   } catch {
-    return { file, data, header: null, warnings: [`${file}: first line is not a session header; copied unchanged`] }
+    if (encodingMatches) {
+      return { file, data, header: null, warnings: [`${file}: first line is not a session header; copied unchanged`] }
+    }
+    return { file: null, data: null, header: null, warnings: [`${file}: first line is not JSON and the physical encoding does not match; skipped`] }
   }
-  if (header?.type !== 'session') return { file, data, header: null, warnings: [`${file}: unexpected header type; copied unchanged`] }
-  if (header.version !== HEADER_VERSION) return { file, data, header, warnings: [`${file}: header version ${header.version}; copied unchanged`] }
-  if (header.cwd === cwd) return { file, data, header, warnings: [] }
-  header.cwd = cwd
-  const rest = newline < 0 ? '' : text.slice(newline)
-  const out = Buffer.from(JSON.stringify(header) + rest)
-  return { file: zstd ? file.slice(0, -'.zstd'.length) : file, data: out, header, warnings: [] }
+  if (header?.type !== 'session') {
+    if (encodingMatches) {
+      return { file, data, header: null, warnings: [`${file}: unexpected header type; copied unchanged`] }
+    }
+    return { file: null, data: null, header: null, warnings: [`${file}: unexpected first line and a foreign physical encoding; skipped`] }
+  }
+  if (header.cwd === cwd && encodingMatches) return { file, data, header, warnings: [] }
+  if (header.version !== HEADER_VERSION) {
+    // Historical generations are the harness's migration domain: never
+    // hand-edit their headers, and keep the original bytes whenever the
+    // encoding already matches this device's storage.
+    if (encodingMatches) {
+      return { file, data, header, warnings: [`${file}: header version ${header.version}; copied unchanged`] }
+    }
+    warnings.push(`${file}: header version ${header.version}; re-encoded for this device's session storage with its cwd left as stored`)
+  } else {
+    header.cwd = cwd
+  }
+  const headerLine = JSON.stringify(header) + '\n'
+  const body = newline < 0 ? '' : text.slice(newline + 1)
+  if (targetEncoding === 'none') {
+    return { file: sourceZstd ? file.slice(0, -'.zstd'.length) : file, data: Buffer.from(headerLine + body, 'utf8'), header, warnings }
+  }
+  const out = body.length === 0
+    ? zstdFrame(headerLine)
+    : Buffer.concat([zstdFrame(headerLine), zstdFrame(body)])
+  return { file: sourceZstd ? file : `${file}.zstd`, data: out, header, warnings }
 }
 
 /**
@@ -480,6 +656,9 @@ export async function importPackage(pkg, options = {}) {
   const onProgress = options.onProgress ?? (() => {})
   const report = { workspaces: [], skills: { added: 0, skipped: 0 }, attachments: { added: 0, skipped: 0 }, warnings: [] }
   const sessionsRoot = path.join(dshHome(), 'sessions')
+  // Every stored log must match the root's one physical encoding, or the
+  // device's DSH refuses to list the whole root at its next start.
+  const rootEncoding = detectRootEncoding(sessionsRoot)
   for (const ws of pkg.workspaces) {
     const rawTarget = mappings[ws.dirKey]
     const target = rawTarget === null || rawTarget === undefined ? null : normalizeTarget(rawTarget)
@@ -503,7 +682,7 @@ export async function importPackage(pkg, options = {}) {
     const onDisk = new Set()
     onProgress(`${ws.title}: ${ws.sessions.size} sessions`)
     for (const [sessionId, files] of ws.sessions) {
-      const sessionDir = path.join(projectDir, sessionId)
+      const sessionDir = path.join(projectDir, encodeSegment(sessionId))
       if (isDir(sessionDir) && fs.readdirSync(sessionDir).some((f) => f.startsWith('session.v'))) {
         existing += 1
         onDisk.add(sessionId)
@@ -511,12 +690,20 @@ export async function importPackage(pkg, options = {}) {
       }
       fs.mkdirSync(sessionDir, { recursive: true })
       let header = null
+      let storedAny = false
       for (const file of files) {
         if (file.file.includes('..') || path.isAbsolute(file.file)) throw new Error(`unsafe entry name: ${file.file}`)
-        const result = rewriteHeader(file.data, file.file, target)
+        const result = rewriteHeader(file.data, file.file, target, rootEncoding)
         report.warnings.push(...result.warnings)
         if (result.header !== null) header = result.header
+        if (result.file === null) continue
         fs.writeFileSync(path.join(sessionDir, result.file), result.data)
+        storedAny = true
+      }
+      if (!storedAny) {
+        report.warnings.push(`${ws.title}: session ${sessionId} has no importable log; skipped`)
+        try { fs.rmdirSync(sessionDir) } catch { /* keep an untouched directory */ }
+        continue
       }
       written += 1
       placed.push({ id: sessionId, header })
@@ -532,7 +719,7 @@ export async function importPackage(pkg, options = {}) {
       try {
         const entity = await registry.create(target, ws.title)
         registered = true
-        const attachable = [...placed, ...[...onDisk].map((id) => ({ id, header: readStoredHeader(path.join(projectDir, id)) }))]
+        const attachable = [...placed, ...[...onDisk].map((id) => ({ id, header: readStoredHeader(path.join(projectDir, encodeSegment(id))) }))]
           .filter(({ header }) => header === null || header.origin !== 'subagent')
         for (const { id, header } of attachable) {
           try {
